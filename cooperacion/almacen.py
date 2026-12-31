@@ -30,6 +30,9 @@ CREATE TABLE IF NOT EXISTS claves_reintento (
     caduca REAL NOT NULL,
     PRIMARY KEY (comunidad, perfil, operacion, clave)
 );
+"""
+
+INDICE_CLAVES_REINTENTO = """
 CREATE INDEX IF NOT EXISTS idx_claves_reintento_entidad
     ON claves_reintento(comunidad, entidad_id);
 """
@@ -117,8 +120,6 @@ CREATE TABLE IF NOT EXISTS boletines_claves (
     creado REAL NOT NULL,
     PRIMARY KEY (comunidad, autor, clave)
 );
-
-PRAGMA user_version = 2;
 """
 
 
@@ -176,11 +177,14 @@ class Almacen:
                 if not {"comunidad", "entidad_id", "caduca"}.issubset(columnas):
                     # Caché de reintentos antigua: se descarta y se recrea con
                     # clave por comunidad, entidad y caducidad.
-                    con.executescript(
-                        "DROP TABLE IF EXISTS claves_reintento;\n"
-                        + TABLA_CLAVES_REINTENTO
-                        + "\nPRAGMA user_version = 2;"
-                    )
+                    con.executescript("DROP TABLE IF EXISTS claves_reintento;\n")
+                # El índice usa columnas de la versión 2; solo se crea cuando
+                # la tabla ya tiene el esquema nuevo.
+                con.executescript(
+                    TABLA_CLAVES_REINTENTO
+                    + INDICE_CLAVES_REINTENTO
+                    + "\nPRAGMA user_version = 2;"
+                )
                 return
             except ErrorCooperacion:
                 raise
