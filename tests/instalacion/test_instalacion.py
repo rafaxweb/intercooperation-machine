@@ -657,6 +657,82 @@ def test_c08_actualizacion_y_reversion_reales_010_020_sin_error_interno(tmp_path
         moderno.cerrar()
 
 
+def _instalar_010_y_actualizar_020(tmp_path):
+    estado = tmp_path / "estado"
+    escribir_padron(estado, {"c1": ["ana"], "c2": ["ana"]})
+    fuente_010 = _materializar_010(tmp_path / "fuente-0.1.0")
+    bundle_010 = tmp_path / "bundle-0.1.0"
+    _gestor(
+        "empaquetar", "--origen", str(fuente_010), "--salida", str(bundle_010)
+    )
+    destino = tmp_path / "instalacion"
+    _gestor(
+        "instalar",
+        "--bundle",
+        str(bundle_010),
+        "--destino",
+        str(destino),
+        "--estado",
+        str(estado),
+    )
+    lanzador = destino / "bin" / "cooperacion-mcp"
+    bundle_020 = tmp_path / "bundle-0.2.0"
+    _gestor("empaquetar", "--origen", str(RAIZ), "--salida", str(bundle_020))
+    _gestor(
+        "actualizar", "--destino", str(destino), "--bundle", str(bundle_020)
+    )
+    return estado, destino, lanzador, bundle_020
+
+
+def test_c08_reversion_010_retira_con_clave_sin_error_interno(tmp_path):
+    estado, destino, lanzador, _ = _instalar_010_y_actualizar_020(tmp_path)
+    moderno = ServicioLanzado(lanzador, estado, "ana", "c1", caducidad_horas="24")
+    try:
+        moderno.initialize()
+        para_retirar, error = moderno.llamar(
+            "publicar_necesidad",
+            {
+                "titulo": "se retira tras revertir",
+                "cuerpo": "0.2.0",
+                "clave_reintento": "k-ret-v2",
+            },
+        )
+        assert not error
+    finally:
+        moderno.cerrar()
+
+    _, revertido = _gestor("revertir", "--destino", str(destino))
+    assert revertido["version_actual"] == "0.1.0"
+
+    antiguo = ServicioLanzado(lanzador, estado, "ana", "c1", caducidad_horas="24")
+    try:
+        antiguo.initialize()
+        # B2: 0.1.0 retira con clave sobre base v2 sin ERROR_INTERNO y sin
+        # dejar la solicitud visible; el reintento es idempotente.
+        retirada, error = antiguo.llamar(
+            "retirar_necesidad",
+            {"necesidad_id": para_retirar["id"], "clave_reintento": "ret-v2"},
+        )
+        assert not error, retirada
+        assert retirada["retirada"] is True
+        _, error = antiguo.llamar(
+            "consultar_necesidad", {"necesidad_id": para_retirar["id"]}
+        )
+        assert error
+        listado, error = antiguo.llamar("listar_necesidades")
+        assert not error
+        assert para_retirar["id"] not in {n["id"] for n in listado["necesidades"]}
+        repetida, error = antiguo.llamar(
+            "retirar_necesidad",
+            {"necesidad_id": para_retirar["id"], "clave_reintento": "ret-v2"},
+        )
+        assert not error, repetida
+        assert repetida["reintento"] is True
+        assert repetida["vigente"] is False
+    finally:
+        antiguo.cerrar()
+
+
 def test_revertir_fallo_al_persistir_no_deja_estado_divergente(tmp_path):
     from distribucion import gestor
 

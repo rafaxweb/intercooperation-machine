@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS claves_reintento (
 # defecto permiten insertar y el disparador completa comunidad, entidad y
 # caducidad desde el resultado y la solicitud vigente.
 TRIGGER_CLAVES_REINTENTO_V1 = """
-CREATE TRIGGER IF NOT EXISTS trg_claves_reintento_completar
+CREATE TRIGGER trg_claves_reintento_completar
 AFTER INSERT ON claves_reintento
 WHEN NEW.comunidad = '' OR NEW.entidad_id = '' OR NEW.caduca <= 0
 BEGIN
@@ -61,7 +61,31 @@ BEGIN
                             ELSE json_extract(NEW.resultado, '$.id')
                         END
                 END
-            )
+            ),
+            (
+                SELECT e.comunidad FROM eventos e
+                WHERE e.entidad_id = CASE
+                    WHEN json_valid(NEW.resultado) THEN
+                        CASE WHEN NEW.operacion = 'responder_necesidad'
+                            THEN COALESCE(
+                                json_extract(NEW.resultado, '$.necesidad_id'),
+                                json_extract(NEW.resultado, '$.id')
+                            )
+                            ELSE json_extract(NEW.resultado, '$.id')
+                        END
+                END
+                  AND e.comunidad != ''
+                ORDER BY e.id DESC LIMIT 1
+            ),
+            (
+                SELECT n2.comunidad FROM respuestas r
+                JOIN necesidades n2 ON n2.id = r.necesidad_id
+                WHERE r.id = CASE
+                    WHEN json_valid(NEW.resultado)
+                        THEN json_extract(NEW.resultado, '$.id')
+                END
+            ),
+            ''
         ),
         entidad_id = COALESCE(
             NULLIF(entidad_id, ''),
@@ -78,28 +102,72 @@ BEGIN
         ),
         caduca = CASE
             WHEN caduca > 0 THEN caduca
-            WHEN json_valid(NEW.resultado) THEN
-                COALESCE(
-                    (
-                        SELECT n.caduca FROM necesidades n
-                        WHERE n.id = CASE
-                            WHEN NEW.operacion = 'responder_necesidad'
+            ELSE COALESCE(
+                (
+                    SELECT n.caduca FROM necesidades n
+                    WHERE n.id = CASE
+                        WHEN json_valid(NEW.resultado) THEN
+                            CASE WHEN NEW.operacion = 'responder_necesidad'
                                 THEN COALESCE(
                                     json_extract(NEW.resultado, '$.necesidad_id'),
                                     json_extract(NEW.resultado, '$.id')
                                 )
-                            ELSE json_extract(NEW.resultado, '$.id')
-                        END
-                    ),
-                    json_extract(NEW.resultado, '$.caduca'),
-                    0
-                )
-            ELSE 0
+                                ELSE json_extract(NEW.resultado, '$.id')
+                            END
+                    END
+                ),
+                CASE WHEN json_valid(NEW.resultado)
+                    THEN json_extract(NEW.resultado, '$.caduca') END,
+                (
+                    SELECT json_extract(c.resultado, '$.caduca')
+                    FROM claves_reintento c
+                    WHERE c.entidad_id = CASE
+                        WHEN json_valid(NEW.resultado) THEN
+                            CASE WHEN NEW.operacion = 'responder_necesidad'
+                                THEN COALESCE(
+                                    json_extract(NEW.resultado, '$.necesidad_id'),
+                                    json_extract(NEW.resultado, '$.id')
+                                )
+                                ELSE json_extract(NEW.resultado, '$.id')
+                            END
+                    END
+                      AND c.rowid != NEW.rowid
+                      AND json_valid(c.resultado)
+                      AND json_extract(c.resultado, '$.caduca') IS NOT NULL
+                    ORDER BY c.creado DESC LIMIT 1
+                ),
+                (
+                    SELECT MIN(e.creado) FROM eventos e
+                    WHERE e.entidad_id = CASE
+                        WHEN json_valid(NEW.resultado) THEN
+                            CASE WHEN NEW.operacion = 'responder_necesidad'
+                                THEN COALESCE(
+                                    json_extract(NEW.resultado, '$.necesidad_id'),
+                                    json_extract(NEW.resultado, '$.id')
+                                )
+                                ELSE json_extract(NEW.resultado, '$.id')
+                            END
+                    END
+                      AND e.tipo = 'necesidad' AND e.accion = 'alta'
+                ) + 86400.0,
+                (
+                    SELECT n2.caduca FROM respuestas r
+                    JOIN necesidades n2 ON n2.id = r.necesidad_id
+                    WHERE r.id = CASE
+                        WHEN json_valid(NEW.resultado)
+                            THEN json_extract(NEW.resultado, '$.id')
+                    END
+                ),
+                0
+            )
         END
     WHERE rowid = NEW.rowid;
 END;
 """
 
+# Cuando 0.2.0 (o el mantenimiento de 0.1.0) purga una solicitud vencida,
+# emite un evento de caducidad: la caché de reintento de esa entidad deja de
+# ser legible de inmediato, también para el lector antiguo.
 INDICE_CLAVES_REINTENTO = """
 CREATE INDEX IF NOT EXISTS idx_claves_reintento_entidad
     ON claves_reintento(comunidad, entidad_id);
@@ -427,6 +495,7 @@ class Almacen:
                         # Caché v1: se migra conservando las claves de
                         # entidades aún vigentes y descartando las demás.
                         self._migrar_claves_reintento(con, ahora)
+                    con.execute("DROP TRIGGER IF EXISTS trg_claves_reintento_completar")
                     con.execute(TRIGGER_CLAVES_REINTENTO_V1)
                     con.execute(INDICE_CLAVES_REINTENTO)
                     con.execute("PRAGMA user_version = 2")
