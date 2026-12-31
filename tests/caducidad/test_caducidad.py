@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+import sqlite3
+import time
 
 import pytest
 
@@ -91,6 +93,48 @@ def test_caducidad_configurable_y_arranque_purga(tmp_path):
     assert almacen["respuestas"] == 0
     assert almacen["adjuntos"] == 0
     assert almacen["adjuntos_huerfanos"] == 0
+
+
+def test_respuesta_esperando_bloqueo_no_se_acepta_tras_vencer(tmp_path):
+    estado = tmp_path / "estado"
+    reloj = Reloj(1000.0)
+    comunidades = {"c1": ["ana", "beto"]}
+    ana = montar(estado, "ana", "c1", reloj, comunidades=comunidades)
+    beto = montar(estado, "beto", "c1", reloj)
+    publicada = ana.publicar_necesidad("t", "c")
+
+    # Otra conexión retiene BEGIN IMMEDIATE: la respuesta queda esperando el
+    # bloqueo mientras el reloj cruza la caducidad. La vigencia debe medirse
+    # con el reloj efectivo dentro de la transacción, no antes de esperar.
+    con = sqlite3.connect(
+        str(estado / "tablon.db"), timeout=10, isolation_level=None
+    )
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        with ThreadPoolExecutor(max_workers=1) as ejecutor:
+            futuro = ejecutor.submit(
+                beto.responder_necesidad,
+                publicada["id"],
+                "respuesta tardía",
+                clave_reintento="r-bloqueo",
+            )
+            limite = time.monotonic() + 2.0
+            while not futuro.running() and time.monotonic() < limite:
+                time.sleep(0.01)
+            time.sleep(0.4)
+            assert not futuro.done()
+            reloj.poner(publicada["caduca"])
+            con.execute("COMMIT")
+            with pytest.raises(NoDisponible):
+                futuro.result(timeout=10)
+    finally:
+        con.close()
+
+    almacen = contar(estado)
+    assert almacen["necesidades"] == 0
+    assert almacen["respuestas"] == 0
+    assert almacen["adjuntos"] == 0
+    assert almacen["claves_reintento"] == 0
 
 
 def test_retirada_propietario_cascada_y_ajena(tmp_path):
