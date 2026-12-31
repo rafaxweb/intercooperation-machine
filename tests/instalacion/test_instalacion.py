@@ -1,0 +1,302 @@
+"""C08 · distribución local: instalar, actualizar, fallo, revertir y recuperar.
+
+Comprobación E: instalar en limpio sin Aprendedor, reiniciar el servicio,
+inducir un fallo de actualización y recuperar el servicio sin reactivar
+contenido vencido.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from tests.apoyo import RAIZ, adjunto, contar, escribir_padron
+
+
+def _gestor(*argumentos: str, check: bool = True) -> tuple[subprocess.CompletedProcess, dict]:
+    proceso = subprocess.run(
+        [sys.executable, str(RAIZ / "distribucion" / "gestor.py"), *argumentos],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    try:
+        datos = json.loads(proceso.stdout.strip().splitlines()[-1])
+    except Exception:
+        datos = {"ok": False, "salida": proceso.stdout, "error": proceso.stderr}
+    if check:
+        assert proceso.returncode == 0, (argumentos, proceso.stdout, proceso.stderr)
+    return proceso, datos
+
+
+def _copiar_fuente(destino: Path, version: str, interfaz: str | None = None) -> Path:
+    destino.mkdir(parents=True)
+    shutil.copytree(
+        RAIZ / "cooperacion",
+        destino / "cooperacion",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    shutil.copy2(RAIZ / "pyproject.toml", destino / "pyproject.toml")
+    (destino / "VERSION").write_text(version + "\n", encoding="utf-8")
+    if interfaz is not None:
+        ruta = destino / "cooperacion" / "contrato.py"
+        texto = ruta.read_text(encoding="utf-8")
+        assert 'VERSION_INTERFAZ = "1.0.0"' in texto
+        ruta.write_text(
+            texto.replace(
+                'VERSION_INTERFAZ = "1.0.0"', f'VERSION_INTERFAZ = "{interfaz}"'
+            ),
+            encoding="utf-8",
+        )
+    return destino
+
+
+def _huella_estado(estado: Path) -> dict[str, str]:
+    resultado: dict[str, str] = {}
+    for ruta in sorted(estado.rglob("*")):
+        if ruta.is_file():
+            huella = hashlib.sha256(ruta.read_bytes()).hexdigest()
+            resultado[ruta.relative_to(estado).as_posix()] = huella
+    return resultado
+
+
+class ServicioLanzado:
+    """Arranca el lanzador instalado y habla MCP por stdio."""
+
+    def __init__(self, lanzador: Path, estado: Path, perfil: str, comunidad: str) -> None:
+        entorno = os.environ.copy()
+        for clave in list(entorno):
+            if clave.startswith("COOPERACION_"):
+                del entorno[clave]
+        entorno.update(
+            {
+                "COOPERACION_PERFIL": perfil,
+                "COOPERACION_COMUNIDAD": comunidad,
+                "COOPERACION_ESTADO": str(estado),
+                "COOPERACION_CADUCIDAD_HORAS": "0.0002",  # 0.72 s
+            }
+        )
+        self.proc = subprocess.Popen(
+            [str(lanzador)],
+            cwd="/tmp",
+            env=entorno,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        self.siguiente_id = 1
+
+    def pedir(self, metodo: str, params: dict | None = None) -> dict:
+        identificador = self.siguiente_id
+        self.siguiente_id += 1
+        mensaje = {"jsonrpc": "2.0", "id": identificador, "method": metodo}
+        if params is not None:
+            mensaje["params"] = params
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        self.proc.stdin.write(json.dumps(mensaje, ensure_ascii=False) + "\n")
+        self.proc.stdin.flush()
+        linea = self.proc.stdout.readline()
+        assert linea, self.proc.stderr.read() if self.proc.stderr else ""
+        respuesta = json.loads(linea)
+        assert respuesta.get("id") == identificador
+        return respuesta
+
+    def initialize(self) -> None:
+        respuesta = self.pedir("initialize", {"protocolVersion": "2025-11-25"})
+        assert "result" in respuesta
+        self.proc.stdin.write(
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"
+        )
+        self.proc.stdin.flush()
+
+    def llamar(self, nombre: str, argumentos: dict | None = None) -> tuple[dict, bool]:
+        respuesta = self.pedir(
+            "tools/call", {"name": nombre, "arguments": argumentos or {}}
+        )
+        resultado = respuesta["result"]
+        return json.loads(resultado["content"][0]["text"]), bool(resultado["isError"])
+
+    def cerrar(self) -> None:
+        if self.proc.stdin is not None and not self.proc.stdin.closed:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait(timeout=5)
+        for flujo in (self.proc.stdout, self.proc.stderr):
+            if flujo is not None and not flujo.closed:
+                try:
+                    flujo.close()
+                except OSError:
+                    pass
+
+
+def test_c08_instalacion_actualizacion_fallo_reversion_y_recuperacion(tmp_path):
+    estado = tmp_path / "estado"
+    escribir_padron(estado, {"c1": ["ana"]})
+
+    # 1. Empaquetar e instalar en limpio sin Aprendedor.
+    bundle_010 = tmp_path / "bundle-0.1.0"
+    _, manifiesto = _gestor(
+        "empaquetar", "--origen", str(RAIZ), "--salida", str(bundle_010)
+    )
+    assert manifiesto["ok"] is True
+    assert manifiesto["version"] == "0.1.0"
+    assert manifiesto["version_interfaz"] == "1.0.0"
+
+    destino = tmp_path / "instalacion"
+    _, instalado = _gestor(
+        "instalar",
+        "--bundle",
+        str(bundle_010),
+        "--destino",
+        str(destino),
+        "--estado",
+        str(estado),
+    )
+    assert instalado["version_actual"] == "0.1.0"
+    assert (destino / "actual").is_symlink()
+    lanzador = destino / "bin" / "cooperacion-mcp"
+    assert lanzador.is_file() and os.access(lanzador, os.X_OK)
+    instalacion = json.loads((destino / "instalacion.json").read_text(encoding="utf-8"))
+    assert instalacion["version_actual"] == "0.1.0"
+    assert instalacion["historial"] == ["0.1.0"]
+    assert instalacion["estado"] == str(estado.resolve())
+
+    # 2. Arrancar el servicio instalado, publicar y dejar vencer una solicitud.
+    servicio = ServicioLanzado(lanzador, estado, "ana", "c1")
+    try:
+        servicio.initialize()
+        necesidad, error = servicio.llamar(
+            "publicar_necesidad",
+            {
+                "titulo": "vencida antes de actualizar",
+                "cuerpo": "no debe resucitar",
+                "adjuntos": [adjunto("vieja.txt", b"datos vencidos")],
+            },
+        )
+        assert not error
+        boletin, error = servicio.llamar(
+            "publicar_boletin", {"novedades": ["boletín vigente sin caducidad 24 h"]}
+        )
+        assert not error
+    finally:
+        servicio.cerrar()
+    time.sleep(0.9)
+    estado_antes = _huella_estado(estado)
+    assert "tablon.db" in estado_antes
+
+    # 3. Comprobar compatibilidad declarada.
+    proceso, comprobado = _gestor(
+        "comprobar", "--destino", str(destino), "--requiere", "1.0.0"
+    )
+    assert proceso.returncode == 0
+    assert comprobado["ok"] is True and comprobado["compatible"] is True
+    proceso, incompatible = _gestor(
+        "comprobar", "--destino", str(destino), "--requiere", "2.0.0", check=False
+    )
+    assert proceso.returncode == 1
+    assert incompatible["ok"] is False and incompatible["compatible"] is False
+
+    # 4. Actualización válida 0.2.0; el estado no se toca.
+    fuente_020 = _copiar_fuente(tmp_path / "fuente-0.2.0", "0.2.0")
+    bundle_020 = tmp_path / "bundle-0.2.0"
+    _gestor("empaquetar", "--origen", str(fuente_020), "--salida", str(bundle_020))
+    _, actualizado = _gestor(
+        "actualizar", "--destino", str(destino), "--bundle", str(bundle_020)
+    )
+    assert actualizado["version_actual"] == "0.2.0"
+    assert actualizado["historial"] == ["0.1.0", "0.2.0"]
+    assert (destino / "actual").resolve() == (destino / "versiones" / "0.2.0").resolve()
+    assert _huella_estado(estado) == estado_antes
+
+    # 5. Fallo de actualización por paquete corrupto: no cambia la activa.
+    bundle_malo = tmp_path / "bundle-0.3.0"
+    shutil.copytree(bundle_020, bundle_malo)
+    manifiesto_malo = json.loads(
+        (bundle_malo / "MANIFIESTO.json").read_text(encoding="utf-8")
+    )
+    manifiesto_malo["version"] = "0.3.0"
+    (bundle_malo / "MANIFIESTO.json").write_text(
+        json.dumps(manifiesto_malo), encoding="utf-8"
+    )
+    # Se altera un fichero sin actualizar su huella: fallo inducido.
+    with (bundle_malo / "cooperacion" / "contrato.py").open("a", encoding="utf-8") as f:
+        f.write("\n# paquete corrupto\n")
+    proceso, fallo = _gestor(
+        "actualizar", "--destino", str(destino), "--bundle", str(bundle_malo),
+        check=False,
+    )
+    assert proceso.returncode == 1
+    assert fallo["ok"] is False
+    assert "huella" in fallo["error"] or "coincide" in fallo["error"]
+    assert json.loads((destino / "instalacion.json").read_text(encoding="utf-8"))[
+        "version_actual"
+    ] == "0.2.0"
+    assert (destino / "actual").resolve() == (destino / "versiones" / "0.2.0").resolve()
+    assert _huella_estado(estado) == estado_antes
+
+    # 6. Fallo de actualización por interfaz incompatible: tampoco muta.
+    fuente_200 = _copiar_fuente(
+        tmp_path / "fuente-2.0.0", "2.0.0", interfaz="2.0.0"
+    )
+    bundle_200 = tmp_path / "bundle-2.0.0"
+    _gestor("empaquetar", "--origen", str(fuente_200), "--salida", str(bundle_200))
+    proceso, incompatible_update = _gestor(
+        "actualizar", "--destino", str(destino), "--bundle", str(bundle_200),
+        check=False,
+    )
+    assert proceso.returncode == 1
+    assert incompatible_update["ok"] is False
+    assert "incompatible" in incompatible_update["error"]
+    assert json.loads((destino / "instalacion.json").read_text(encoding="utf-8"))[
+        "version_actual"
+    ] == "0.2.0"
+    assert _huella_estado(estado) == estado_antes
+
+    # 7. Reversión a 0.1.0 y recuperación del servicio sin resucitar vencidos.
+    _, revertido = _gestor("revertir", "--destino", str(destino))
+    assert revertido["version_actual"] == "0.1.0"
+    assert revertido["historial"] == ["0.1.0"]
+    assert (destino / "actual").resolve() == (destino / "versiones" / "0.1.0").resolve()
+    assert _huella_estado(estado) == estado_antes
+    proceso, comprobado = _gestor("comprobar", "--destino", str(destino))
+    assert proceso.returncode == 0 and comprobado["ok"] is True
+
+    recuperado = ServicioLanzado(lanzador, estado, "ana", "c1")
+    try:
+        recuperado.initialize()
+        _, error = recuperado.llamar(
+            "consultar_necesidad", {"necesidad_id": necesidad["id"]}
+        )
+        assert error
+        novedades, error = recuperado.llamar("consultar_novedades", {"cursor": 0})
+        assert not error
+        assert all(n["id"] != necesidad["id"] for n in novedades["novedades"])
+        boletines, error = recuperado.llamar("consultar_boletines")
+        assert not error
+        assert [b["novedades"] for b in boletines["boletines"]] == [
+            ["boletín vigente sin caducidad 24 h"]
+        ]
+    finally:
+        recuperado.cerrar()
+
+    almacen = contar(estado)
+    assert almacen["necesidades"] == 0
+    assert almacen["respuestas"] == 0
+    assert almacen["adjuntos"] == 0
+    assert almacen["adjuntos_huerfanos"] == 0
+    assert almacen["boletines"] == 1

@@ -1,0 +1,201 @@
+"""Almacén SQLite del tablón, fuera de la wiki y de los agentes.
+
+Modo WAL, ``busy_timeout`` y claves foráneas activas en cada conexión. Cada
+operación abre una conexión corta y usa ``BEGIN IMMEDIATE`` para serializar
+escrituras entre procesos. La base no se expone por MCP: solo se llega a ella
+a través de las operaciones del tablón.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+from .contrato import ErrorCooperacion
+
+BUSY_TIMEOUT_MS = 5000
+
+ESQUEMA = """
+CREATE TABLE IF NOT EXISTS necesidades (
+    id TEXT PRIMARY KEY,
+    comunidad TEXT NOT NULL,
+    autor TEXT NOT NULL,
+    titulo TEXT NOT NULL,
+    cuerpo TEXT NOT NULL,
+    creada REAL NOT NULL,
+    caduca REAL NOT NULL,
+    actualizada REAL NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_necesidades_comunidad
+    ON necesidades(comunidad, creada);
+
+CREATE TABLE IF NOT EXISTS respuestas (
+    id TEXT PRIMARY KEY,
+    comunidad TEXT NOT NULL,
+    necesidad_id TEXT NOT NULL REFERENCES necesidades(id) ON DELETE CASCADE,
+    autor TEXT NOT NULL,
+    cuerpo TEXT NOT NULL,
+    creada REAL NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_respuestas_necesidad
+    ON respuestas(necesidad_id, creada);
+
+CREATE TABLE IF NOT EXISTS adjuntos (
+    id TEXT PRIMARY KEY,
+    comunidad TEXT NOT NULL,
+    necesidad_id TEXT NOT NULL REFERENCES necesidades(id) ON DELETE CASCADE,
+    origen_tipo TEXT NOT NULL CHECK (origen_tipo IN ('necesidad', 'respuesta')),
+    origen_id TEXT NOT NULL,
+    nombre TEXT NOT NULL,
+    bytes BLOB NOT NULL,
+    huella TEXT NOT NULL,
+    autor TEXT NOT NULL,
+    procedencia TEXT NOT NULL DEFAULT '',
+    creado REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_adjuntos_origen
+    ON adjuntos(origen_tipo, origen_id);
+CREATE INDEX IF NOT EXISTS idx_adjuntos_necesidad
+    ON adjuntos(necesidad_id);
+
+CREATE TABLE IF NOT EXISTS eventos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    comunidad TEXT NOT NULL,
+    tipo TEXT NOT NULL,
+    entidad_id TEXT NOT NULL,
+    accion TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    creado REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_eventos_comunidad
+    ON eventos(comunidad, id);
+
+CREATE TABLE IF NOT EXISTS claves_reintento (
+    perfil TEXT NOT NULL,
+    operacion TEXT NOT NULL,
+    clave TEXT NOT NULL,
+    resultado TEXT NOT NULL,
+    creado REAL NOT NULL,
+    PRIMARY KEY (perfil, operacion, clave)
+);
+
+CREATE TABLE IF NOT EXISTS boletines (
+    comunidad TEXT NOT NULL,
+    autor TEXT NOT NULL,
+    ciclo TEXT,
+    novedades TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    actualizado REAL NOT NULL,
+    PRIMARY KEY (comunidad, autor)
+);
+CREATE INDEX IF NOT EXISTS idx_boletines_comunidad
+    ON boletines(comunidad);
+
+CREATE TABLE IF NOT EXISTS boletines_versiones (
+    comunidad TEXT NOT NULL,
+    autor TEXT NOT NULL,
+    ultima INTEGER NOT NULL,
+    PRIMARY KEY (comunidad, autor)
+);
+
+CREATE TABLE IF NOT EXISTS boletines_claves (
+    comunidad TEXT NOT NULL,
+    autor TEXT NOT NULL,
+    clave TEXT NOT NULL,
+    creado REAL NOT NULL,
+    PRIMARY KEY (comunidad, autor, clave)
+);
+
+PRAGMA user_version = 1;
+"""
+
+
+class Almacen:
+    """Conexiones cortas y transacciones sobre ``tablon.db``."""
+
+    def __init__(self, ruta: str | Path, *, busy_timeout_ms: int = BUSY_TIMEOUT_MS) -> None:
+        self.ruta = Path(ruta)
+        self.busy_timeout_ms = int(busy_timeout_ms)
+
+    def conectar(self) -> sqlite3.Connection:
+        self.ruta.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            con = sqlite3.connect(
+                str(self.ruta),
+                timeout=self.busy_timeout_ms / 1000.0,
+                isolation_level=None,
+            )
+        except sqlite3.Error as exc:
+            raise ErrorCooperacion("almacén no disponible") from exc
+        con.row_factory = sqlite3.Row
+        try:
+            con.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms}")
+            con.execute("PRAGMA foreign_keys = ON")
+            con.execute("PRAGMA synchronous = NORMAL")
+        except sqlite3.Error as exc:
+            con.close()
+            raise ErrorCooperacion("almacén no disponible") from exc
+        return con
+
+    def _fijar_wal(self, con: sqlite3.Connection, limite: float) -> None:
+        """Activa WAL tolerando arranques simultáneos de varios procesos."""
+        while True:
+            try:
+                modo = con.execute("PRAGMA journal_mode = WAL").fetchone()
+                if modo is not None and str(modo[0]).lower() == "wal":
+                    return
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) and "busy" not in str(exc):
+                    raise
+            if time.monotonic() >= limite:
+                raise ErrorCooperacion("almacén no disponible")
+            time.sleep(0.05)
+
+    def inicializar(self) -> None:
+        limite = time.monotonic() + max(5.0, self.busy_timeout_ms / 1000.0)
+        while True:
+            con = self.conectar()
+            try:
+                self._fijar_wal(con, limite)
+                con.executescript(ESQUEMA)
+                return
+            except ErrorCooperacion:
+                raise
+            except sqlite3.Error as exc:
+                if (
+                    ("locked" in str(exc) or "busy" in str(exc))
+                    and time.monotonic() < limite
+                ):
+                    con.close()
+                    time.sleep(0.05)
+                    continue
+                raise ErrorCooperacion("no se pudo inicializar el almacén") from exc
+            finally:
+                con.close()
+
+    @contextmanager
+    def transaccion(self, *, inmediata: bool = True) -> Iterator[sqlite3.Connection]:
+        con = self.conectar()
+        try:
+            con.execute("BEGIN IMMEDIATE" if inmediata else "BEGIN")
+            try:
+                yield con
+            except BaseException:
+                try:
+                    con.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            else:
+                con.execute("COMMIT")
+        except ErrorCooperacion:
+            raise
+        except sqlite3.Error as exc:
+            raise ErrorCooperacion("no se pudo completar la operación") from exc
+        finally:
+            con.close()

@@ -1,0 +1,623 @@
+"""Tablón SQLite: solicitudes, respuestas, adjuntos, novedades y boletines.
+
+Métodos de dominio con identidad ya autorizada (``comunidad`` y ``perfil``
+vienen del host a través de :mod:`cooperacion.servidor`). Todas las escrituras
+validan antes de abrir la transacción para rechazar sin mutar. Cada operación
+ejecuta la limpieza determinista de caducidad y huérfanos.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from pathlib import Path
+from typing import Callable
+
+from . import boletines, caducidad, novedades
+from .caducidad import calcular_caduca
+from .adjuntos import (
+    adjuntos_de,
+    descargar_adjunto as _descargar_adjunto,
+    insertar_adjuntos,
+    obtener_adjunto,
+    preparar_adjuntos,
+)
+from .almacen import Almacen
+from .contrato import (
+    Configuracion,
+    EntradaInvalida,
+    LimiteExcedido,
+    NoAutorizado,
+    NoDisponible,
+    nuevo_id,
+    validar_clave,
+    validar_id,
+    validar_texto,
+)
+
+
+def _meta_respuesta(con: sqlite3.Connection, fila: sqlite3.Row) -> dict:
+    return {
+        "id": fila["id"],
+        "necesidad_id": fila["necesidad_id"],
+        "autor": fila["autor"],
+        "cuerpo": fila["cuerpo"],
+        "creada": fila["creada"],
+        "version": fila["version"],
+        "adjuntos": adjuntos_de(
+            con,
+            comunidad=fila["comunidad"],
+            origen_tipo="respuesta",
+            origen_id=fila["id"],
+        ),
+    }
+
+
+def _meta_necesidad(con: sqlite3.Connection, fila: sqlite3.Row) -> dict:
+    return {
+        "id": fila["id"],
+        "autor": fila["autor"],
+        "titulo": fila["titulo"],
+        "cuerpo": fila["cuerpo"],
+        "creada": fila["creada"],
+        "caduca": fila["caduca"],
+        "actualizada": fila["actualizada"],
+        "version": fila["version"],
+        "adjuntos": adjuntos_de(
+            con,
+            comunidad=fila["comunidad"],
+            origen_tipo="necesidad",
+            origen_id=fila["id"],
+        ),
+    }
+
+
+class Tablon:
+    def __init__(
+        self,
+        ruta_db: str | Path,
+        config: Configuracion,
+        *,
+        reloj: Callable[[], float] = time.time,
+    ) -> None:
+        self.config = config
+        self.reloj = reloj
+        self.almacen = Almacen(ruta_db)
+        self._inicializado = False
+
+    def _ahora(self) -> float:
+        return float(self.reloj())
+
+    def inicializar(self) -> dict:
+        self.almacen.inicializar()
+        with self.almacen.transaccion() as con:
+            resultado = caducidad.mantener(con, self._ahora())
+        self._inicializado = True
+        return resultado
+
+    def asegurar_inicializado(self) -> None:
+        if not self._inicializado:
+            self.inicializar()
+
+    def mantener(self) -> dict:
+        self.asegurar_inicializado()
+        with self.almacen.transaccion() as con:
+            return caducidad.mantener(con, self._ahora())
+
+    def _purgar(self, ahora: float) -> None:
+        """Limpieza en su propia transacción para que persista aunque la
+        operación siguiente rechace la petición (vencida, ajena, etc.)."""
+        with self.almacen.transaccion() as con:
+            caducidad.mantener(con, ahora)
+
+    # --- Idempotencia ---------------------------------------------------
+
+    @staticmethod
+    def _leer_clave(
+        con: sqlite3.Connection, perfil: str, operacion: str, clave: str | None
+    ) -> dict | None:
+        if clave is None:
+            return None
+        fila = con.execute(
+            """
+            SELECT resultado FROM claves_reintento
+            WHERE perfil = ? AND operacion = ? AND clave = ?
+            """,
+            (perfil, operacion, clave),
+        ).fetchone()
+        if fila is None:
+            return None
+        resultado = json.loads(fila["resultado"])
+        resultado["reintento"] = True
+        return resultado
+
+    @staticmethod
+    def _guardar_clave(
+        con: sqlite3.Connection,
+        perfil: str,
+        operacion: str,
+        clave: str | None,
+        resultado: dict,
+        ahora: float,
+    ) -> None:
+        if clave is None:
+            return
+        con.execute(
+            """
+            INSERT INTO claves_reintento (perfil, operacion, clave, resultado, creado)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                perfil,
+                operacion,
+                clave,
+                json.dumps(resultado, ensure_ascii=False, sort_keys=True),
+                float(ahora),
+            ),
+        )
+
+    def _reintento_con_vigencia(
+        self,
+        con: sqlite3.Connection,
+        resultado: dict,
+        *,
+        tabla: str,
+        comunidad: str,
+    ) -> dict:
+        identificador = resultado.get("id")
+        if tabla == "respuestas":
+            existe = con.execute(
+                """
+                SELECT 1 FROM respuestas r
+                JOIN necesidades n ON n.id = r.necesidad_id
+                WHERE r.id = ? AND r.comunidad = ? AND n.comunidad = ?
+                """,
+                (identificador, comunidad, comunidad),
+            ).fetchone()
+        else:
+            existe = con.execute(
+                f"SELECT 1 FROM {tabla} WHERE id = ? AND comunidad = ?",
+                (identificador, comunidad),
+            ).fetchone()
+        resultado["vigente"] = existe is not None
+        return resultado
+
+    # --- Solicitudes ----------------------------------------------------
+
+    def publicar_necesidad(
+        self,
+        comunidad: str,
+        autor: str,
+        titulo: object,
+        cuerpo: object,
+        adjuntos: object = None,
+        clave_reintento: object = None,
+    ) -> dict:
+        titulo_valido = validar_texto(
+            titulo, "titulo", self.config.max_titulo, recortar=True
+        )
+        cuerpo_valido = validar_texto(cuerpo, "cuerpo", self.config.max_cuerpo)
+        preparados = preparar_adjuntos(adjuntos, self.config)
+        clave = validar_clave(clave_reintento)
+        self.asegurar_inicializado()
+        ahora = self._ahora()
+        self._purgar(ahora)
+        with self.almacen.transaccion() as con:
+            previo = self._leer_clave(con, autor, "publicar_necesidad", clave)
+            if previo is not None:
+                return self._reintento_con_vigencia(
+                    con, previo, tabla="necesidades", comunidad=comunidad
+                )
+            identificador = nuevo_id("nec")
+            caduca = calcular_caduca(ahora, self.config)
+            con.execute(
+                """
+                INSERT INTO necesidades
+                    (id, comunidad, autor, titulo, cuerpo, creada, caduca,
+                     actualizada, version)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+                """,
+                (
+                    identificador,
+                    comunidad,
+                    autor,
+                    titulo_valido,
+                    cuerpo_valido,
+                    ahora,
+                    caduca,
+                    ahora,
+                ),
+            )
+            metadatos = insertar_adjuntos(
+                con,
+                comunidad=comunidad,
+                necesidad_id=identificador,
+                origen_tipo="necesidad",
+                origen_id=identificador,
+                autor=autor,
+                preparados=preparados,
+                creado=ahora,
+            )
+            novedades.registrar_evento(
+                con,
+                comunidad=comunidad,
+                tipo="necesidad",
+                entidad_id=identificador,
+                accion="alta",
+                version=1,
+                creado=ahora,
+            )
+            resultado = {
+                "id": identificador,
+                "autor": autor,
+                "titulo": titulo_valido,
+                "cuerpo": cuerpo_valido,
+                "creada": ahora,
+                "caduca": caduca,
+                "actualizada": ahora,
+                "version": 1,
+                "adjuntos": metadatos,
+                "reintento": False,
+            }
+            self._guardar_clave(
+                con, autor, "publicar_necesidad", clave, resultado, ahora
+            )
+            return resultado
+
+    def editar_necesidad(
+        self,
+        comunidad: str,
+        perfil: str,
+        necesidad_id: object,
+        titulo: object = None,
+        cuerpo: object = None,
+        clave_reintento: object = None,
+    ) -> dict:
+        identificador = validar_id(necesidad_id, "nec")
+        if titulo is None and cuerpo is None:
+            raise EntradaInvalida("nada que editar")
+        titulo_valido = (
+            None
+            if titulo is None
+            else validar_texto(
+                titulo, "titulo", self.config.max_titulo, recortar=True
+            )
+        )
+        cuerpo_valido = (
+            None
+            if cuerpo is None
+            else validar_texto(cuerpo, "cuerpo", self.config.max_cuerpo)
+        )
+        clave = validar_clave(clave_reintento)
+        self.asegurar_inicializado()
+        ahora = self._ahora()
+        self._purgar(ahora)
+        with self.almacen.transaccion() as con:
+            previo = self._leer_clave(con, perfil, "editar_necesidad", clave)
+            if previo is not None:
+                return self._reintento_con_vigencia(
+                    con, previo, tabla="necesidades", comunidad=comunidad
+                )
+            fila = con.execute(
+                "SELECT * FROM necesidades WHERE id = ? AND comunidad = ?",
+                (identificador, comunidad),
+            ).fetchone()
+            if fila is None:
+                raise NoDisponible()
+            if fila["autor"] != perfil:
+                raise NoAutorizado("solo el propietario puede editar la solicitud")
+            nuevo_titulo = titulo_valido if titulo_valido is not None else fila["titulo"]
+            nuevo_cuerpo = cuerpo_valido if cuerpo_valido is not None else fila["cuerpo"]
+            version = int(fila["version"]) + 1
+            con.execute(
+                """
+                UPDATE necesidades
+                SET titulo = ?, cuerpo = ?, actualizada = ?, version = ?
+                WHERE id = ?
+                """,
+                (nuevo_titulo, nuevo_cuerpo, ahora, version, identificador),
+            )
+            novedades.registrar_evento(
+                con,
+                comunidad=comunidad,
+                tipo="necesidad",
+                entidad_id=identificador,
+                accion="edicion",
+                version=version,
+                creado=ahora,
+            )
+            resultado = {
+                "id": identificador,
+                "autor": fila["autor"],
+                "titulo": nuevo_titulo,
+                "cuerpo": nuevo_cuerpo,
+                "creada": fila["creada"],
+                "caduca": fila["caduca"],
+                "actualizada": ahora,
+                "version": version,
+                "reintento": False,
+            }
+            self._guardar_clave(
+                con, perfil, "editar_necesidad", clave, resultado, ahora
+            )
+            return resultado
+
+    def retirar_necesidad(
+        self,
+        comunidad: str,
+        perfil: str,
+        necesidad_id: object,
+        clave_reintento: object = None,
+    ) -> dict:
+        identificador = validar_id(necesidad_id, "nec")
+        clave = validar_clave(clave_reintento)
+        self.asegurar_inicializado()
+        ahora = self._ahora()
+        self._purgar(ahora)
+        with self.almacen.transaccion() as con:
+            previo = self._leer_clave(con, perfil, "retirar_necesidad", clave)
+            if previo is not None:
+                return self._reintento_con_vigencia(
+                    con, previo, tabla="necesidades", comunidad=comunidad
+                )
+            fila = con.execute(
+                "SELECT * FROM necesidades WHERE id = ? AND comunidad = ?",
+                (identificador, comunidad),
+            ).fetchone()
+            if fila is None:
+                raise NoDisponible()
+            if fila["autor"] != perfil:
+                raise NoAutorizado("solo el propietario puede retirar la solicitud")
+            con.execute(
+                "DELETE FROM adjuntos WHERE necesidad_id = ?", (identificador,)
+            )
+            con.execute(
+                "DELETE FROM respuestas WHERE necesidad_id = ?", (identificador,)
+            )
+            con.execute(
+                "DELETE FROM necesidades WHERE id = ?", (identificador,)
+            )
+            novedades.registrar_evento(
+                con,
+                comunidad=comunidad,
+                tipo="retirada",
+                entidad_id=identificador,
+                accion="retirada",
+                version=fila["version"],
+                creado=ahora,
+            )
+            resultado = {
+                "id": identificador,
+                "retirada": True,
+                "reintento": False,
+            }
+            self._guardar_clave(
+                con, perfil, "retirar_necesidad", clave, resultado, ahora
+            )
+            return resultado
+
+    # --- Respuestas -----------------------------------------------------
+
+    def responder_necesidad(
+        self,
+        comunidad: str,
+        autor: str,
+        necesidad_id: object,
+        cuerpo: object,
+        adjuntos: object = None,
+        clave_reintento: object = None,
+    ) -> dict:
+        identificador_necesidad = validar_id(necesidad_id, "nec")
+        cuerpo_valido = validar_texto(cuerpo, "cuerpo", self.config.max_cuerpo)
+        preparados = preparar_adjuntos(adjuntos, self.config)
+        clave = validar_clave(clave_reintento)
+        self.asegurar_inicializado()
+        ahora = self._ahora()
+        self._purgar(ahora)
+        with self.almacen.transaccion() as con:
+            previo = self._leer_clave(con, autor, "responder_necesidad", clave)
+            if previo is not None:
+                return self._reintento_con_vigencia(
+                    con, previo, tabla="respuestas", comunidad=comunidad
+                )
+            fila_necesidad = con.execute(
+                "SELECT * FROM necesidades WHERE id = ? AND comunidad = ?",
+                (identificador_necesidad, comunidad),
+            ).fetchone()
+            if fila_necesidad is None:
+                raise NoDisponible()
+            identificador = nuevo_id("rsp")
+            con.execute(
+                """
+                INSERT INTO respuestas
+                    (id, comunidad, necesidad_id, autor, cuerpo, creada, version)
+                VALUES (?, ?, ?, ?, ?, ?, 1)
+                """,
+                (
+                    identificador,
+                    comunidad,
+                    identificador_necesidad,
+                    autor,
+                    cuerpo_valido,
+                    ahora,
+                ),
+            )
+            metadatos = insertar_adjuntos(
+                con,
+                comunidad=comunidad,
+                necesidad_id=identificador_necesidad,
+                origen_tipo="respuesta",
+                origen_id=identificador,
+                autor=autor,
+                preparados=preparados,
+                creado=ahora,
+            )
+            novedades.registrar_evento(
+                con,
+                comunidad=comunidad,
+                tipo="respuesta",
+                entidad_id=identificador,
+                accion="alta",
+                version=1,
+                creado=ahora,
+            )
+            resultado = {
+                "id": identificador,
+                "necesidad_id": identificador_necesidad,
+                "autor": autor,
+                "cuerpo": cuerpo_valido,
+                "creada": ahora,
+                "version": 1,
+                "adjuntos": metadatos,
+                "reintento": False,
+            }
+            self._guardar_clave(
+                con, autor, "responder_necesidad", clave, resultado, ahora
+            )
+            return resultado
+
+    # --- Consultas ------------------------------------------------------
+
+    def consultar_necesidad(self, comunidad: str, necesidad_id: object) -> dict:
+        identificador = validar_id(necesidad_id, "nec")
+        self.asegurar_inicializado()
+        ahora = self._ahora()
+        self._purgar(ahora)
+        with self.almacen.transaccion() as con:
+            fila = con.execute(
+                "SELECT * FROM necesidades WHERE id = ? AND comunidad = ?",
+                (identificador, comunidad),
+            ).fetchone()
+            if fila is None:
+                raise NoDisponible()
+            respuestas = con.execute(
+                """
+                SELECT * FROM respuestas
+                WHERE necesidad_id = ? AND comunidad = ?
+                ORDER BY creada ASC, rowid ASC
+                """,
+                (identificador, comunidad),
+            ).fetchall()
+            return {
+                "necesidad": _meta_necesidad(con, fila),
+                "respuestas": [_meta_respuesta(con, r) for r in respuestas],
+            }
+
+    def listar_necesidades(self, comunidad: str) -> dict:
+        self.asegurar_inicializado()
+        ahora = self._ahora()
+        self._purgar(ahora)
+        with self.almacen.transaccion() as con:
+            filas = con.execute(
+                """
+                SELECT * FROM necesidades
+                WHERE comunidad = ?
+                ORDER BY creada ASC, rowid ASC
+                """,
+                (comunidad,),
+            ).fetchall()
+            resultado = []
+            for fila in filas:
+                respuestas = con.execute(
+                    "SELECT COUNT(*) AS n FROM respuestas WHERE necesidad_id = ?",
+                    (fila["id"],),
+                ).fetchone()["n"]
+                adjuntos = con.execute(
+                    "SELECT COUNT(*) AS n FROM adjuntos WHERE necesidad_id = ?",
+                    (fila["id"],),
+                ).fetchone()["n"]
+                resultado.append(
+                    {
+                        "id": fila["id"],
+                        "autor": fila["autor"],
+                        "titulo": fila["titulo"],
+                        "creada": fila["creada"],
+                        "caduca": fila["caduca"],
+                        "version": fila["version"],
+                        "respuestas": int(respuestas),
+                        "adjuntos": int(adjuntos),
+                    }
+                )
+            return {"necesidades": resultado}
+
+    def descargar_adjunto(self, comunidad: str, adjunto_id: object) -> dict:
+        identificador = validar_id(adjunto_id, "adj")
+        self.asegurar_inicializado()
+        ahora = self._ahora()
+        self._purgar(ahora)
+        with self.almacen.transaccion() as con:
+            fila = obtener_adjunto(
+                con, comunidad=comunidad, adjunto_id=identificador
+            )
+            if fila is None:
+                raise NoDisponible()
+            return _descargar_adjunto(fila)
+
+    def consultar_novedades(
+        self,
+        comunidad: str,
+        cursor: object = 0,
+        lote: object = None,
+    ) -> dict:
+        if isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0:
+            raise EntradaInvalida("cursor no válido")
+        if lote is None:
+            lote_valido = self.config.lote_novedades
+        else:
+            if isinstance(lote, bool) or not isinstance(lote, int) or lote < 1:
+                raise EntradaInvalida("lote no válido")
+            if lote > self.config.lote_novedades:
+                raise LimiteExcedido(
+                    f"lote supera el máximo {self.config.lote_novedades}"
+                )
+            lote_valido = lote
+        self.asegurar_inicializado()
+        ahora = self._ahora()
+        self._purgar(ahora)
+        with self.almacen.transaccion() as con:
+            return novedades.leer_novedades(
+                con,
+                comunidad=comunidad,
+                cursor=cursor,
+                lote=lote_valido,
+            )
+
+    # --- Boletines ------------------------------------------------------
+
+    def publicar_boletin(
+        self,
+        comunidad: str,
+        autor: str,
+        novedades_boletin: object,
+        ciclo: object = None,
+        clave_reintento: object = None,
+    ) -> dict:
+        limpias, ciclo_valido = boletines.validar_parametros_boletin(
+            novedades_boletin, ciclo
+        )
+        clave = validar_clave(clave_reintento)
+        self.asegurar_inicializado()
+        ahora = self._ahora()
+        self._purgar(ahora)
+        with self.almacen.transaccion() as con:
+            return boletines.publicar_boletin(
+                con,
+                comunidad=comunidad,
+                autor=autor,
+                novedades=limpias,
+                ciclo=ciclo_valido,
+                clave=clave,
+                ahora=ahora,
+            )
+
+    def consultar_boletines(self, comunidad: str) -> dict:
+        self.asegurar_inicializado()
+        ahora = self._ahora()
+        self._purgar(ahora)
+        with self.almacen.transaccion() as con:
+            return {
+                "boletines": boletines.consultar_boletines(
+                    con, comunidad=comunidad
+                )
+            }
