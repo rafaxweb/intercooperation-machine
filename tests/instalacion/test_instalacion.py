@@ -823,3 +823,93 @@ def test_revertir_fallo_al_persistir_no_deja_estado_divergente(tmp_path):
     assert proceso.returncode == 0
     assert comprobado["ok"] is True
     assert comprobado["version_actual"] == "0.2.1"
+
+
+def _crear_base_esquema(estado: Path, version: int) -> Path:
+    estado.mkdir(parents=True, exist_ok=True)
+    ruta = estado / "tablon.db"
+    con = sqlite3.connect(str(ruta))
+    try:
+        con.execute(f"PRAGMA user_version={int(version)}")
+        con.execute("CREATE TABLE t(x)")
+        con.commit()
+    finally:
+        con.close()
+    return ruta
+
+
+def _empaquetar_010(tmp_path: Path) -> Path:
+    fuente = _materializar_010(tmp_path / "fuente-0.1.0")
+    bundle = tmp_path / "bundle-0.1.0"
+    _gestor("empaquetar", "--origen", str(fuente), "--salida", str(bundle))
+    return bundle
+
+
+def test_instalar_con_base_bloqueada_falla_en_cerrado(tmp_path):
+    estado = tmp_path / "estado"
+    ruta_db = _crear_base_esquema(estado, 2)
+    bundle_010 = _empaquetar_010(tmp_path)
+    destino = tmp_path / "instalacion"
+
+    guion = (
+        "import sqlite3, sys, time\n"
+        "con = sqlite3.connect(sys.argv[1])\n"
+        "con.execute('BEGIN EXCLUSIVE')\n"
+        "con.execute('INSERT INTO t VALUES (1)')\n"
+        "print('READY', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    bloqueo = subprocess.Popen(
+        [sys.executable, "-c", guion, str(ruta_db)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert bloqueo.stdout is not None
+        assert bloqueo.stdout.readline().strip() == "READY"
+        proceso, datos = _gestor(
+            "instalar",
+            "--bundle",
+            str(bundle_010),
+            "--destino",
+            str(destino),
+            "--estado",
+            str(estado),
+            check=False,
+        )
+    finally:
+        bloqueo.kill()
+        bloqueo.wait(timeout=5)
+        for flujo in (bloqueo.stdout, bloqueo.stderr):
+            if flujo is not None and not flujo.closed:
+                flujo.close()
+
+    assert proceso.returncode == 1
+    assert datos["ok"] is False
+    assert "bloqueada" in datos["error"]
+    assert not (destino / "instalacion.json").exists()
+
+
+def test_instalar_con_base_corrupta_falla_en_cerrado(tmp_path):
+    estado = tmp_path / "estado"
+    estado.mkdir()
+    (estado / "tablon.db").write_bytes(b"esto no es una base sqlite valida")
+    bundle_020 = tmp_path / "bundle-0.2.0"
+    _gestor("empaquetar", "--origen", str(RAIZ), "--salida", str(bundle_020))
+    destino = tmp_path / "instalacion"
+
+    proceso, datos = _gestor(
+        "instalar",
+        "--bundle",
+        str(bundle_020),
+        "--destino",
+        str(destino),
+        "--estado",
+        str(estado),
+        check=False,
+    )
+    assert proceso.returncode == 1
+    assert datos["ok"] is False
+    assert "ilegible" in datos["error"] or "corrupta" in datos["error"]
+    assert not (destino / "instalacion.json").exists()

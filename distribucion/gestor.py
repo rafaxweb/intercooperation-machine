@@ -14,12 +14,14 @@ arranque del servicio purga la caducidad.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 import re
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -136,23 +138,65 @@ def _esquema_instalado(destino: Path, version: str) -> int:
     return _esquema_en(version_dir)
 
 
+def _comprobar_bloqueo_estado(ruta: Path) -> None:
+    """Rechaza una base presente si otro proceso mantiene un bloqueo de escritura."""
+    try:
+        descriptor = os.open(ruta, os.O_RDONLY)
+    except OSError as exc:
+        raise GestorError(
+            f"la base de estado {ruta} está presente pero no se puede leer: {exc}"
+        ) from None
+    try:
+        try:
+            consulta = struct.pack(
+                "hhqqi4x", fcntl.F_RDLCK, os.SEEK_SET, 0, 0x7FFFFFFF, 0
+            )
+            respuesta = fcntl.fcntl(descriptor, fcntl.F_GETLK, consulta)
+        except OSError as exc:
+            raise GestorError(
+                f"no se pudo comprobar el bloqueo de la base de estado {ruta}: {exc}"
+            ) from None
+    finally:
+        os.close(descriptor)
+    tamano = struct.calcsize("hhqqi")
+    if len(respuesta) < tamano:
+        raise GestorError(
+            f"no se pudo comprobar el bloqueo de la base de estado {ruta}"
+        )
+    if struct.unpack("hhqqi", respuesta[:tamano])[0] != fcntl.F_UNLCK:
+        raise GestorError(
+            f"la base de estado {ruta} está bloqueada y no se puede determinar "
+            "su esquema; operación rechazada"
+        )
+
+
 def _esquema_estado(estado: str | os.PathLike | None) -> int:
-    """Lee ``PRAGMA user_version`` del tablon.db del estado, si existe."""
+    """Lee ``PRAGMA user_version`` del tablon.db del estado.
+
+    Una base ausente se considera desconocida/virgen (esquema 0). Una base
+    presente pero bloqueada, ilegible o corrupta falla en cerrado con
+    ``GestorError``: no se asume esquema 1.
+    """
     if not estado:
         return 0
     ruta = Path(estado).expanduser() / "tablon.db"
     if not ruta.is_file():
         return 0
+    _comprobar_bloqueo_estado(ruta)
     try:
         con = sqlite3.connect(str(ruta), timeout=1.0)
         try:
             fila = con.execute("PRAGMA user_version").fetchone()
         finally:
             con.close()
-    except sqlite3.Error:
-        return 0
-    if fila is None or not isinstance(fila[0], int):
-        return 0
+    except sqlite3.Error as exc:
+        raise GestorError(
+            f"la base de estado {ruta} es ilegible o está corrupta: {exc}"
+        ) from None
+    if fila is None or not isinstance(fila[0], int) or fila[0] < 0:
+        raise GestorError(
+            f"no se pudo leer el esquema de la base de estado {ruta}"
+        )
     return int(fila[0])
 
 
