@@ -19,7 +19,24 @@ from .contrato import ErrorCooperacion
 
 BUSY_TIMEOUT_MS = 5000
 
+SEPARADOR_PERFIL = "\x1f"
 CADUCIDAD_POR_DEFECTO_S = 24 * 3600.0
+
+
+def perfil_para_v2(comunidad: str, perfil: str) -> str:
+    """Clave interna de perfil para v2, invisible al lector 0.1.0.
+
+    El código 0.1.0 busca por ``(perfil, operacion, clave)`` sin filtrar
+    comunidad ni caducidad. Guardar el perfil con la comunidad delante hace
+    que ese lector no pueda leer filas v2 (ni vencidas ni de otra comunidad);
+    las filas v1 escritas por 0.1.0 se conservan sin codificar y se normalizan
+    al volver a arrancar 0.2.0.
+    """
+    return f"{comunidad}{SEPARADOR_PERFIL}{perfil}"
+
+
+def _perfil_es_v2(perfil: object) -> bool:
+    return isinstance(perfil, str) and SEPARADOR_PERFIL in perfil
 
 
 TABLA_CLAVES_REINTENTO = """
@@ -39,7 +56,8 @@ CREATE TABLE IF NOT EXISTS claves_reintento (
 # Compatibilidad hacia atrás con el código 0.1.0: su INSERT sólo trae las
 # columnas v1 (perfil, operacion, clave, resultado, creado). Los valores por
 # defecto permiten insertar y el disparador completa comunidad, entidad y
-# caducidad desde el resultado y la solicitud vigente.
+# caducidad desde la solicitud viva, los eventos (incluida su retirada) o el
+# resultado cacheado. Nunca deja NULL en columnas NOT NULL.
 TRIGGER_CLAVES_REINTENTO_V1 = """
 CREATE TRIGGER trg_claves_reintento_completar
 AFTER INSERT ON claves_reintento
@@ -168,6 +186,26 @@ END;
 # Cuando 0.2.0 (o el mantenimiento de 0.1.0) purga una solicitud vencida,
 # emite un evento de caducidad: la caché de reintento de esa entidad deja de
 # ser legible de inmediato, también para el lector antiguo.
+TRIGGER_CLAVES_REINTENTO_CADUCIDAD = """
+CREATE TRIGGER trg_claves_reintento_caducidad
+AFTER INSERT ON eventos
+WHEN NEW.accion = 'caducidad'
+BEGIN
+    DELETE FROM claves_reintento WHERE entidad_id = NEW.entidad_id;
+END;
+"""
+
+# Al retirar/borrar una solicitud se eliminan sus claves; 0.2.0 conserva las
+# que correspondan haciendo una instantánea y reinsertándolas en la misma
+# transacción, mientras que 0.1.0 no las conservaba (v1 no tenía caducidad).
+TRIGGER_CLAVES_REINTENTO_RETIRADA = """
+CREATE TRIGGER trg_claves_reintento_retirada
+AFTER DELETE ON necesidades
+BEGIN
+    DELETE FROM claves_reintento WHERE entidad_id = OLD.id;
+END;
+"""
+
 INDICE_CLAVES_REINTENTO = """
 CREATE INDEX IF NOT EXISTS idx_claves_reintento_entidad
     ON claves_reintento(comunidad, entidad_id);
@@ -446,6 +484,8 @@ class Almacen:
             if caduca <= float(ahora):
                 continue
             perfil = fila["perfil"]
+            if not _perfil_es_v2(perfil):
+                perfil = perfil_para_v2(comunidad, perfil)
             nuevas.append(
                 (
                     comunidad,
@@ -471,6 +511,60 @@ class Almacen:
                 nuevas,
             )
 
+    @classmethod
+    def _normalizar_claves_reintento(
+        cls, con: sqlite3.Connection, ahora: float
+    ) -> None:
+        """Deja cualquier base v2 completa (defaults, trigger y perfiles v2)."""
+        info = [
+            fila
+            for fila in con.execute("PRAGMA table_info(claves_reintento)")
+        ]
+        columnas = {fila[1] for fila in info}
+        if not {"comunidad", "entidad_id", "caduca"}.issubset(columnas):
+            cls._migrar_claves_reintento(con, ahora)
+        # Normaliza perfiles v1 (escritos por 0.1.0 o bases previas) a la
+        # forma visible solo para v2, resolviendo comunidad si faltaba.
+        filas = con.execute(
+            "SELECT rowid, comunidad, perfil, operacion, clave, entidad_id, "
+            "resultado FROM claves_reintento"
+        ).fetchall()
+        for fila in filas:
+            perfil = fila["perfil"]
+            if _perfil_es_v2(perfil):
+                continue
+            comunidad = fila["comunidad"]
+            if not comunidad:
+                entidad_id = fila["entidad_id"]
+                if not entidad_id:
+                    try:
+                        resultado = json.loads(fila["resultado"])
+                    except (TypeError, ValueError):
+                        resultado = None
+                    if isinstance(resultado, dict):
+                        entidad_id = resultado.get("necesidad_id") or resultado.get("id")
+                if isinstance(entidad_id, str) and entidad_id:
+                    comunidad = cls._comunidad_de_entidad(con, entidad_id) or ""
+            if not comunidad:
+                continue
+            codificado = perfil_para_v2(comunidad, perfil)
+            existe = con.execute(
+                """
+                SELECT 1 FROM claves_reintento
+                WHERE comunidad = ? AND perfil = ? AND operacion = ? AND clave = ?
+                """,
+                (comunidad, codificado, fila["operacion"], fila["clave"]),
+            ).fetchone()
+            if existe is not None:
+                con.execute(
+                    "DELETE FROM claves_reintento WHERE rowid = ?",
+                    (fila["rowid"],),
+                )
+            else:
+                con.execute(
+                    "UPDATE claves_reintento SET perfil = ? WHERE rowid = ?",
+                    (codificado, fila["rowid"]),
+                )
 
     def inicializar(self, *, ahora: float | None = None) -> None:
         if ahora is None:
@@ -483,20 +577,16 @@ class Almacen:
                 con.executescript(ESQUEMA)
                 con.execute("BEGIN IMMEDIATE")
                 try:
-                    columnas = {
-                        fila[1]
-                        for fila in con.execute(
-                            "PRAGMA table_info(claves_reintento)"
-                        )
-                    }
-                    if not {"comunidad", "entidad_id", "caduca"}.issubset(
-                        columnas
+                    self._normalizar_claves_reintento(con, ahora)
+                    for disparador in (
+                        "trg_claves_reintento_completar",
+                        "trg_claves_reintento_caducidad",
+                        "trg_claves_reintento_retirada",
                     ):
-                        # Caché v1: se migra conservando las claves de
-                        # entidades aún vigentes y descartando las demás.
-                        self._migrar_claves_reintento(con, ahora)
-                    con.execute("DROP TRIGGER IF EXISTS trg_claves_reintento_completar")
+                        con.execute(f"DROP TRIGGER IF EXISTS {disparador}")
                     con.execute(TRIGGER_CLAVES_REINTENTO_V1)
+                    con.execute(TRIGGER_CLAVES_REINTENTO_CADUCIDAD)
+                    con.execute(TRIGGER_CLAVES_REINTENTO_RETIRADA)
                     con.execute(INDICE_CLAVES_REINTENTO)
                     con.execute("PRAGMA user_version = 2")
                     con.execute("COMMIT")

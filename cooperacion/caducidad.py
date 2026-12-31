@@ -51,16 +51,6 @@ def mantener(con: sqlite3.Connection, ahora: float) -> dict:
         "SELECT id, comunidad, autor, version FROM necesidades WHERE caduca <= ?",
         (float(ahora),),
     ).fetchall()
-    for fila in vencidas:
-        con.execute("DELETE FROM necesidades WHERE id = ?", (fila["id"],))
-        con.execute(
-            """
-            INSERT INTO eventos
-                (comunidad, tipo, entidad_id, accion, version, creado)
-            VALUES (?, 'retirada', ?, 'caducidad', ?, ?)
-            """,
-            (fila["comunidad"], fila["id"], fila["version"], float(ahora)),
-        )
     ids_vencidas = [fila["id"] for fila in vencidas]
     reintentos = con.execute(
         "DELETE FROM claves_reintento WHERE caduca <= ?", (float(ahora),)
@@ -71,6 +61,16 @@ def mantener(con: sqlite3.Connection, ahora: float) -> dict:
             f"DELETE FROM claves_reintento WHERE entidad_id IN ({marcadores})",
             tuple(ids_vencidas),
         ).rowcount
+    for fila in vencidas:
+        con.execute("DELETE FROM necesidades WHERE id = ?", (fila["id"],))
+        con.execute(
+            """
+            INSERT INTO eventos
+                (comunidad, tipo, entidad_id, accion, version, creado)
+            VALUES (?, 'retirada', ?, 'caducidad', ?, ?)
+            """,
+            (fila["comunidad"], fila["id"], fila["version"], float(ahora)),
+        )
     huerfanos = purgar_huerfanos(con)
     return {
         "solicitudes_purgadas": len(vencidas),

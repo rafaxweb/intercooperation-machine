@@ -733,6 +733,118 @@ def test_c08_reversion_010_retira_con_clave_sin_error_interno(tmp_path):
         antiguo.cerrar()
 
 
+def test_c08_reversion_010_no_filtra_vencido_ni_comunidad(tmp_path):
+    estado, destino, lanzador, bundle_020 = _instalar_010_y_actualizar_020(tmp_path)
+
+    moderno = ServicioLanzado(lanzador, estado, "ana", "c1", caducidad_horas="24")
+    try:
+        moderno.initialize()
+        solo_c1, error = moderno.llamar(
+            "publicar_necesidad",
+            {
+                "titulo": "solo en c1",
+                "cuerpo": "contenido privado de c1",
+                "clave_reintento": "k-comunidad",
+            },
+        )
+        assert not error
+    finally:
+        moderno.cerrar()
+
+    # Otra publicación de 0.2.0 con caducidad corta queda vencida antes de
+    # revertir, con su clave aún en la base.
+    corto = ServicioLanzado(lanzador, estado, "ana", "c1", caducidad_horas="0.0002")
+    try:
+        corto.initialize()
+        vencida, error = corto.llamar(
+            "publicar_necesidad",
+            {
+                "titulo": "vencida en 0.2.0",
+                "cuerpo": "cuerpo vencido privado",
+                "clave_reintento": "k-vencida-02",
+            },
+        )
+        assert not error
+    finally:
+        corto.cerrar()
+    time.sleep(0.9)
+
+    _, revertido = _gestor("revertir", "--destino", str(destino))
+    assert revertido["version_actual"] == "0.1.0"
+
+    antiguo_c1 = ServicioLanzado(lanzador, estado, "ana", "c1", caducidad_horas="24")
+    try:
+        antiguo_c1.initialize()
+        # B3: el lector antiguo no devuelve el cuerpo de la publicación
+        # vencida (ya purgada): publica de nuevo, sin reintento ni cuerpo viejo.
+        nueva, error = antiguo_c1.llamar(
+            "publicar_necesidad",
+            {
+                "titulo": "nueva tras vencer",
+                "cuerpo": "cuerpo nuevo",
+                "clave_reintento": "k-vencida-02",
+            },
+        )
+        assert not error, nueva
+        assert nueva["reintento"] is False
+        assert nueva["id"] != vencida["id"]
+        assert nueva["cuerpo"] == "cuerpo nuevo"
+        assert "vigente" not in nueva
+        _, error = antiguo_c1.llamar(
+            "consultar_necesidad", {"necesidad_id": vencida["id"]}
+        )
+        assert error
+    finally:
+        antiguo_c1.cerrar()
+
+    # B3: el mismo perfil en c2 no recibe ID ni cuerpo de la publicación de c1.
+    antiguo_c2 = ServicioLanzado(lanzador, estado, "ana", "c2", caducidad_horas="24")
+    try:
+        antiguo_c2.initialize()
+        en_c2, error = antiguo_c2.llamar(
+            "publicar_necesidad",
+            {
+                "titulo": "en c2",
+                "cuerpo": "texto de c2",
+                "clave_reintento": "k-comunidad",
+            },
+        )
+        assert not error, en_c2
+        assert en_c2["reintento"] is False
+        assert en_c2["id"] != solo_c1["id"]
+        assert en_c2["cuerpo"] == "texto de c2"
+        listado, error = antiguo_c2.llamar("listar_necesidades")
+        assert not error
+        assert {n["id"] for n in listado["necesidades"]} == {en_c2["id"]}
+        assert solo_c1["id"] not in {n["id"] for n in listado["necesidades"]}
+    finally:
+        antiguo_c2.cerrar()
+
+    # Volver a 0.2.0 normaliza las claves escritas por 0.1.0 y conserva la
+    # idempotencia de la publicación de c2.
+    _, reactualizado = _gestor(
+        "actualizar", "--destino", str(destino), "--bundle", str(bundle_020)
+    )
+    assert reactualizado["version_actual"] == "0.2.0"
+    moderno_c2 = ServicioLanzado(lanzador, estado, "ana", "c2", caducidad_horas="24")
+    try:
+        moderno_c2.initialize()
+        reintento, error = moderno_c2.llamar(
+            "publicar_necesidad",
+            {
+                "titulo": "en c2",
+                "cuerpo": "texto de c2",
+                "clave_reintento": "k-comunidad",
+            },
+        )
+        assert not error, reintento
+        assert reintento["reintento"] is True
+        assert reintento["id"] == en_c2["id"]
+        assert reintento["vigente"] is True
+    finally:
+        moderno_c2.cerrar()
+
+
 def test_revertir_fallo_al_persistir_no_deja_estado_divergente(tmp_path):
     from distribucion import gestor
 

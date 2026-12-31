@@ -23,7 +23,7 @@ from .adjuntos import (
     obtener_adjunto,
     preparar_adjuntos,
 )
-from .almacen import Almacen
+from .almacen import Almacen, perfil_para_v2
 from .contrato import (
     Configuracion,
     EntradaInvalida,
@@ -117,12 +117,16 @@ class Tablon:
     ) -> dict | None:
         if clave is None:
             return None
+        perfil_v2 = perfil_para_v2(comunidad, perfil)
         fila = con.execute(
             """
             SELECT resultado FROM claves_reintento
-            WHERE comunidad = ? AND perfil = ? AND operacion = ? AND clave = ?
+            WHERE comunidad = ? AND perfil IN (?, ?)
+              AND operacion = ? AND clave = ?
+            ORDER BY creado DESC, (perfil = ?) DESC
+            LIMIT 1
             """,
-            (comunidad, perfil, operacion, clave),
+            (comunidad, perfil_v2, perfil, operacion, clave, perfil_v2),
         ).fetchone()
         if fila is None:
             return None
@@ -154,7 +158,7 @@ class Tablon:
             """,
             (
                 comunidad,
-                perfil,
+                perfil_para_v2(comunidad, perfil),
                 operacion,
                 clave,
                 entidad_id,
@@ -415,6 +419,18 @@ class Tablon:
                     "solo el propietario puede retirar la solicitud"
                 )
             else:
+                # El disparador de borrado elimina las claves de la solicitud;
+                # se conservan las ya guardadas (su vida es hasta la caducidad
+                # original) reinsertándolas en la misma transacción.
+                claves_previas = con.execute(
+                    """
+                    SELECT comunidad, perfil, operacion, clave, entidad_id,
+                           resultado, creado, caduca
+                    FROM claves_reintento
+                    WHERE comunidad = ? AND entidad_id = ?
+                    """,
+                    (comunidad, identificador),
+                ).fetchall()
                 con.execute(
                     "DELETE FROM adjuntos WHERE necesidad_id = ?", (identificador,)
                 )
@@ -425,6 +441,16 @@ class Tablon:
                 con.execute(
                     "DELETE FROM necesidades WHERE id = ?", (identificador,)
                 )
+                if claves_previas:
+                    con.executemany(
+                        """
+                        INSERT OR IGNORE INTO claves_reintento
+                            (comunidad, perfil, operacion, clave, entidad_id,
+                             resultado, creado, caduca)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [tuple(clave) for clave in claves_previas],
+                    )
                 novedades.registrar_evento(
                     con,
                     comunidad=comunidad,
