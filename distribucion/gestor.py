@@ -479,6 +479,14 @@ def instalar(
             )
         estado_path.mkdir(parents=True, exist_ok=True)
         _cambiar_actual(destino, version)
+        # Re-verificación tras activar: cierra la ventana entre la primera
+        # comprobación y la activación (una migración puede confirmarse).
+        _comprobar_esquema(
+            destino_version=version,
+            esquema_destino=esquema,
+            esquema_actual=esquema,
+            esquema_bd=_esquema_estado(estado_path),
+        )
         lanzador = _escribir_lanzador(destino, estado_path)
         instalacion = {
             "nombre": "cooperacion-mcp",
@@ -569,6 +577,25 @@ def actualizar(destino: str | os.PathLike, bundle: str | os.PathLike) -> dict:
             os.replace(staging, version_dir)
             instalado = version_dir
         _cambiar_actual(destino, nueva_version)
+        estado_path = _resolver_estado(None, por_defecto=instalacion.get("estado"))
+        try:
+            _comprobar_esquema(
+                destino_version=nueva_version,
+                esquema_destino=nueva_esquema,
+                esquema_actual=nueva_esquema,
+                esquema_bd=_esquema_estado(estado_path),
+            )
+        except GestorError as exc:
+            try:
+                _cambiar_actual(destino, version_actual)
+            except GestorError as exc_restauracion:
+                raise GestorError(
+                    "el esquema dejó de ser compatible tras activar y no se "
+                    "pudo restaurar la versión anterior"
+                ) from exc_restauracion
+            raise GestorError(
+                f"{exc}; se restauró la versión {version_actual}"
+            ) from exc
         historia = list(instalacion["historial"])
         historia.append(nueva_version)
         nueva_instalacion = dict(instalacion)
@@ -642,6 +669,25 @@ def revertir(
         ),
     )
     _cambiar_actual(destino, objetivo)
+    estado_path = _resolver_estado(None, por_defecto=instalacion.get("estado"))
+    try:
+        _comprobar_esquema(
+            destino_version=objetivo,
+            esquema_destino=esquema,
+            esquema_actual=esquema,
+            esquema_bd=_esquema_estado(estado_path),
+        )
+    except GestorError as exc:
+        try:
+            _cambiar_actual(destino, version_actual)
+        except GestorError as exc_restauracion:
+            raise GestorError(
+                "el esquema dejó de ser compatible tras activar y no se "
+                "pudo restaurar la versión anterior"
+            ) from exc_restauracion
+        raise GestorError(
+            f"{exc}; se restauró la versión {version_actual}"
+        ) from exc
     nueva_instalacion = dict(instalacion)
     nueva_instalacion.update(
         {

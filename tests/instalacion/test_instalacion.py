@@ -1177,3 +1177,57 @@ def test_instalar_010_rechaza_esquema_2_tras_checkpoint_durante_comprobacion(
         except sqlite3.Error:
             pass
 
+
+def test_toctou_esquema_tras_activar_restaura_version_anterior(tmp_path):
+    """Si el esquema cambia entre la comprobación y la activación, el gestor
+    deshace el cambio: el enlace y el manifiesto vuelven a la versión previa."""
+    from distribucion import gestor
+
+    estado = tmp_path / "estado"
+    _crear_base_esquema(estado, 1)
+    bundle_010 = _empaquetar_010(tmp_path)
+    destino = tmp_path / "instalacion"
+    _gestor(
+        "instalar",
+        "--bundle",
+        str(bundle_010),
+        "--destino",
+        str(destino),
+        "--estado",
+        str(estado),
+    )
+    bundle_020 = tmp_path / "bundle-0.2.0"
+    _gestor("empaquetar", "--origen", str(RAIZ), "--salida", str(bundle_020))
+
+    enlace_antes = (destino / "actual").resolve()
+    manifiesto_antes = (destino / "instalacion.json").read_text(encoding="utf-8")
+    original = gestor._cambiar_actual
+
+    def _cambiar_actual_con_migracion(ruta, version):
+        original(ruta, version)
+        if version == "0.2.0":
+            con = sqlite3.connect(str(estado / "tablon.db"))
+            try:
+                con.execute("PRAGMA user_version=3")
+                con.commit()
+            finally:
+                con.close()
+
+    gestor._cambiar_actual = _cambiar_actual_con_migracion
+    try:
+        with pytest.raises(gestor.GestorError) as excinfo:
+            gestor.actualizar(destino, bundle_020)
+    finally:
+        gestor._cambiar_actual = original
+
+    assert "esquema" in str(excinfo.value)
+    assert "incompatible" in str(excinfo.value)
+    assert (destino / "actual").resolve() == enlace_antes
+    assert (
+        destino / "instalacion.json"
+    ).read_text(encoding="utf-8") == manifiesto_antes
+    assert not (destino / "versiones" / "0.2.0").exists()
+    proceso, comprobado = _gestor("comprobar", "--destino", str(destino))
+    assert proceso.returncode == 0
+    assert comprobado["ok"] is True
+    assert comprobado["version_actual"] == "0.1.0"
