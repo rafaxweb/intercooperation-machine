@@ -115,16 +115,20 @@ class Tablon:
 
     @staticmethod
     def _leer_clave(
-        con: sqlite3.Connection, perfil: str, operacion: str, clave: str | None
+        con: sqlite3.Connection,
+        comunidad: str,
+        perfil: str,
+        operacion: str,
+        clave: str | None,
     ) -> dict | None:
         if clave is None:
             return None
         fila = con.execute(
             """
             SELECT resultado FROM claves_reintento
-            WHERE perfil = ? AND operacion = ? AND clave = ?
+            WHERE comunidad = ? AND perfil = ? AND operacion = ? AND clave = ?
             """,
-            (perfil, operacion, clave),
+            (comunidad, perfil, operacion, clave),
         ).fetchone()
         if fila is None:
             return None
@@ -135,25 +139,34 @@ class Tablon:
     @staticmethod
     def _guardar_clave(
         con: sqlite3.Connection,
+        comunidad: str,
         perfil: str,
         operacion: str,
         clave: str | None,
         resultado: dict,
         ahora: float,
+        *,
+        entidad_id: str,
+        caduca: float,
     ) -> None:
         if clave is None:
             return
         con.execute(
             """
-            INSERT INTO claves_reintento (perfil, operacion, clave, resultado, creado)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO claves_reintento
+                (comunidad, perfil, operacion, clave, entidad_id, resultado,
+                 creado, caduca)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                comunidad,
                 perfil,
                 operacion,
                 clave,
+                entidad_id,
                 json.dumps(resultado, ensure_ascii=False, sort_keys=True),
                 float(ahora),
+                float(caduca),
             ),
         )
 
@@ -204,7 +217,9 @@ class Tablon:
         ahora = self._ahora()
         self._purgar(ahora)
         with self.almacen.transaccion() as con:
-            previo = self._leer_clave(con, autor, "publicar_necesidad", clave)
+            previo = self._leer_clave(
+                con, comunidad, autor, "publicar_necesidad", clave
+            )
             if previo is not None:
                 return self._reintento_con_vigencia(
                     con, previo, tabla="necesidades", comunidad=comunidad
@@ -261,7 +276,15 @@ class Tablon:
                 "reintento": False,
             }
             self._guardar_clave(
-                con, autor, "publicar_necesidad", clave, resultado, ahora
+                con,
+                comunidad,
+                autor,
+                "publicar_necesidad",
+                clave,
+                resultado,
+                ahora,
+                entidad_id=identificador,
+                caduca=caduca,
             )
             return resultado
 
@@ -294,7 +317,9 @@ class Tablon:
         ahora = self._ahora()
         self._purgar(ahora)
         with self.almacen.transaccion() as con:
-            previo = self._leer_clave(con, perfil, "editar_necesidad", clave)
+            previo = self._leer_clave(
+                con, comunidad, perfil, "editar_necesidad", clave
+            )
             if previo is not None:
                 return self._reintento_con_vigencia(
                     con, previo, tabla="necesidades", comunidad=comunidad
@@ -339,7 +364,15 @@ class Tablon:
                 "reintento": False,
             }
             self._guardar_clave(
-                con, perfil, "editar_necesidad", clave, resultado, ahora
+                con,
+                comunidad,
+                perfil,
+                "editar_necesidad",
+                clave,
+                resultado,
+                ahora,
+                entidad_id=identificador,
+                caduca=fila["caduca"],
             )
             return resultado
 
@@ -356,7 +389,9 @@ class Tablon:
         ahora = self._ahora()
         self._purgar(ahora)
         with self.almacen.transaccion() as con:
-            previo = self._leer_clave(con, perfil, "retirar_necesidad", clave)
+            previo = self._leer_clave(
+                con, comunidad, perfil, "retirar_necesidad", clave
+            )
             if previo is not None:
                 return self._reintento_con_vigencia(
                     con, previo, tabla="necesidades", comunidad=comunidad
@@ -392,8 +427,25 @@ class Tablon:
                 "retirada": True,
                 "reintento": False,
             }
+            # Cualquier caché de reintento de la solicitud o de sus respuestas
+            # desaparece con ella; solo se conserva el de esta retirada.
+            con.execute(
+                """
+                DELETE FROM claves_reintento
+                WHERE comunidad = ? AND entidad_id = ?
+                """,
+                (comunidad, identificador),
+            )
             self._guardar_clave(
-                con, perfil, "retirar_necesidad", clave, resultado, ahora
+                con,
+                comunidad,
+                perfil,
+                "retirar_necesidad",
+                clave,
+                resultado,
+                ahora,
+                entidad_id=identificador,
+                caduca=fila["caduca"],
             )
             return resultado
 
@@ -416,7 +468,9 @@ class Tablon:
         ahora = self._ahora()
         self._purgar(ahora)
         with self.almacen.transaccion() as con:
-            previo = self._leer_clave(con, autor, "responder_necesidad", clave)
+            previo = self._leer_clave(
+                con, comunidad, autor, "responder_necesidad", clave
+            )
             if previo is not None:
                 return self._reintento_con_vigencia(
                     con, previo, tabla="respuestas", comunidad=comunidad
@@ -473,7 +527,15 @@ class Tablon:
                 "reintento": False,
             }
             self._guardar_clave(
-                con, autor, "responder_necesidad", clave, resultado, ahora
+                con,
+                comunidad,
+                autor,
+                "responder_necesidad",
+                clave,
+                resultado,
+                ahora,
+                entidad_id=identificador_necesidad,
+                caduca=fila_necesidad["caduca"],
             )
             return resultado
 

@@ -160,6 +160,84 @@ def test_dos_autores_responden_a_la_vez(tmp_path):
     assert {r["autor"] for r in consulta["respuestas"]} == {"beto", "carla"}
 
 
+def test_reintento_tras_caducidad_no_devuelve_contenido_vencido(tmp_path):
+    estado = tmp_path / "estado"
+    reloj = Reloj(1000.0)
+    ana = montar(estado, "ana", "c1", reloj, comunidades={"c1": ["ana", "beto"]})
+    beto = montar(estado, "beto", "c1", reloj)
+
+    primera = ana.publicar_necesidad(
+        "privada", "contenido vencido", clave_reintento="k-caduca"
+    )
+    respuesta = beto.responder_necesidad(
+        primera["id"], "respuesta vencida", clave_reintento="rk-caduca"
+    )
+    assert contar(estado)["claves_reintento"] == 2
+
+    reloj.poner(primera["caduca"])
+    with pytest.raises(NoDisponible):
+        ana.consultar_necesidad(primera["id"])
+    # La limpieza de caducidad también purga la caché de reintentos.
+    assert contar(estado)["claves_reintento"] == 0
+
+    # Reintentar la clave caducada no devuelve el cuerpo viejo: se ejecuta de
+    # nuevo como solicitud nueva y vigente.
+    nueva = ana.publicar_necesidad(
+        "nueva", "contenido nuevo", clave_reintento="k-caduca"
+    )
+    assert nueva["id"] != primera["id"]
+    assert nueva["reintento"] is False
+    assert nueva["cuerpo"] == "contenido nuevo"
+
+    # Reintentar una respuesta vieja tras caducar tampoco devuelve su cuerpo.
+    with pytest.raises(NoDisponible):
+        beto.responder_necesidad(
+            primera["id"], "otra", clave_reintento="rk-caduca"
+        )
+    assert respuesta["cuerpo"] == "respuesta vencida"
+    assert contar(estado)["necesidades"] == 1
+    assert contar(estado)["respuestas"] == 0
+
+
+def test_reintento_aislado_por_comunidad(tmp_path):
+    estado = tmp_path / "estado"
+    reloj = Reloj()
+    comunidades = {"c1": ["ana"], "c2": ["ana"]}
+    en_c1 = montar(estado, "ana", "c1", reloj, comunidades=comunidades)
+    publicada_c1 = en_c1.publicar_necesidad(
+        "en c1", "texto de c1", clave_reintento="misma-clave"
+    )
+
+    # El mismo perfil se mueve a otra comunidad y repite la clave: debe
+    # publicar en la comunidad nueva, no devolver el contenido de la anterior.
+    en_c2 = montar(estado, "ana", "c2", reloj)
+    publicada_c2 = en_c2.publicar_necesidad(
+        "en c2", "texto de c2", clave_reintento="misma-clave"
+    )
+    assert publicada_c2["id"] != publicada_c1["id"]
+    assert publicada_c2["reintento"] is False
+    assert publicada_c2["cuerpo"] == "texto de c2"
+
+    # Cada comunidad conserva su propio reintento.
+    reintento_c1 = en_c1.publicar_necesidad(
+        "otra vez", "otro texto", clave_reintento="misma-clave"
+    )
+    assert reintento_c1["id"] == publicada_c1["id"]
+    assert reintento_c1["reintento"] is True
+    assert reintento_c1["cuerpo"] == "texto de c1"
+    reintento_c2 = en_c2.publicar_necesidad(
+        "otra vez", "otro texto", clave_reintento="misma-clave"
+    )
+    assert reintento_c2["id"] == publicada_c2["id"]
+    assert reintento_c2["reintento"] is True
+    assert reintento_c2["cuerpo"] == "texto de c2"
+    assert contar(estado)["necesidades"] == 2
+
+    # No hay fuga entre comunidades al consultar.
+    assert en_c1.listar_necesidades()["necesidades"][0]["id"] == publicada_c1["id"]
+    assert en_c2.listar_necesidades()["necesidades"][0]["id"] == publicada_c2["id"]
+
+
 def test_responder_a_retirada_o_inexistente(tmp_path):
     estado = tmp_path / "estado"
     reloj = Reloj()

@@ -18,6 +18,22 @@ from .contrato import ErrorCooperacion
 
 BUSY_TIMEOUT_MS = 5000
 
+TABLA_CLAVES_REINTENTO = """
+CREATE TABLE IF NOT EXISTS claves_reintento (
+    comunidad TEXT NOT NULL,
+    perfil TEXT NOT NULL,
+    operacion TEXT NOT NULL,
+    clave TEXT NOT NULL,
+    entidad_id TEXT NOT NULL,
+    resultado TEXT NOT NULL,
+    creado REAL NOT NULL,
+    caduca REAL NOT NULL,
+    PRIMARY KEY (comunidad, perfil, operacion, clave)
+);
+CREATE INDEX IF NOT EXISTS idx_claves_reintento_entidad
+    ON claves_reintento(comunidad, entidad_id);
+"""
+
 ESQUEMA = """
 CREATE TABLE IF NOT EXISTS necesidades (
     id TEXT PRIMARY KEY,
@@ -74,16 +90,7 @@ CREATE TABLE IF NOT EXISTS eventos (
 );
 CREATE INDEX IF NOT EXISTS idx_eventos_comunidad
     ON eventos(comunidad, id);
-
-CREATE TABLE IF NOT EXISTS claves_reintento (
-    perfil TEXT NOT NULL,
-    operacion TEXT NOT NULL,
-    clave TEXT NOT NULL,
-    resultado TEXT NOT NULL,
-    creado REAL NOT NULL,
-    PRIMARY KEY (perfil, operacion, clave)
-);
-
+""" + TABLA_CLAVES_REINTENTO + """
 CREATE TABLE IF NOT EXISTS boletines (
     comunidad TEXT NOT NULL,
     autor TEXT NOT NULL,
@@ -111,7 +118,7 @@ CREATE TABLE IF NOT EXISTS boletines_claves (
     PRIMARY KEY (comunidad, autor, clave)
 );
 
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 """
 
 
@@ -163,6 +170,17 @@ class Almacen:
             try:
                 self._fijar_wal(con, limite)
                 con.executescript(ESQUEMA)
+                columnas = {
+                    fila[1] for fila in con.execute("PRAGMA table_info(claves_reintento)")
+                }
+                if not {"comunidad", "entidad_id", "caduca"}.issubset(columnas):
+                    # Caché de reintentos antigua: se descarta y se recrea con
+                    # clave por comunidad, entidad y caducidad.
+                    con.executescript(
+                        "DROP TABLE IF EXISTS claves_reintento;\n"
+                        + TABLA_CLAVES_REINTENTO
+                        + "\nPRAGMA user_version = 2;"
+                    )
                 return
             except ErrorCooperacion:
                 raise

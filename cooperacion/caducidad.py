@@ -61,8 +61,19 @@ def mantener(con: sqlite3.Connection, ahora: float) -> dict:
             """,
             (fila["comunidad"], fila["id"], fila["version"], float(ahora)),
         )
+    ids_vencidas = [fila["id"] for fila in vencidas]
+    reintentos = con.execute(
+        "DELETE FROM claves_reintento WHERE caduca <= ?", (float(ahora),)
+    ).rowcount
+    if ids_vencidas:
+        marcadores = ",".join("?" for _ in ids_vencidas)
+        reintentos += con.execute(
+            f"DELETE FROM claves_reintento WHERE entidad_id IN ({marcadores})",
+            tuple(ids_vencidas),
+        ).rowcount
     huerfanos = purgar_huerfanos(con)
     return {
         "solicitudes_purgadas": len(vencidas),
+        "reintentos_purgados": max(0, reintentos),
         **huerfanos,
     }
