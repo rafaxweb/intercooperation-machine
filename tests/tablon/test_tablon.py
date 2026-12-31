@@ -160,6 +160,70 @@ def test_dos_autores_responden_a_la_vez(tmp_path):
     assert {r["autor"] for r in consulta["respuestas"]} == {"beto", "carla"}
 
 
+def test_a04m_reintento_sobrevive_a_retirada_y_reinicio(tmp_path):
+    estado = tmp_path / "estado"
+    reloj = Reloj(1000.0)
+    ana = montar(estado, "ana", "c1", reloj, comunidades={"c1": ["ana", "beto"]})
+    beto = montar(estado, "beto", "c1", reloj)
+
+    primera = ana.publicar_necesidad(
+        "t",
+        "c",
+        adjuntos=[adjunto("a.txt", b"uno")],
+        clave_reintento="k-pub",
+    )
+    respuesta = beto.responder_necesidad(
+        primera["id"],
+        "respuesta",
+        adjuntos=[adjunto("r.txt", b"dos")],
+        clave_reintento="k-resp",
+    )
+    reloj.avanzar(3600)
+    ana.retirar_necesidad(primera["id"])
+    assert contar(estado)["necesidades"] == 0
+    assert contar(estado)["respuestas"] == 0
+    assert contar(estado)["adjuntos"] == 0
+
+    # Reinicio real del servicio: la idempotencia no se pierde al retirar.
+    ana_reiniciado = montar(estado, "ana", "c1", reloj)
+    beto_reiniciado = montar(estado, "beto", "c1", reloj)
+    repetida = ana_reiniciado.publicar_necesidad(
+        "t",
+        "c",
+        adjuntos=[adjunto("otro.txt", b"tres")],
+        clave_reintento="k-pub",
+    )
+    assert repetida["id"] == primera["id"]
+    assert repetida["reintento"] is True
+    assert repetida["vigente"] is False
+    assert contar(estado)["necesidades"] == 0
+    assert contar(estado)["adjuntos"] == 0
+    assert ana_reiniciado.listar_necesidades()["necesidades"] == []
+
+    # La idempotencia de la respuesta también se conserva y no recrea nada.
+    repetida_r = beto_reiniciado.responder_necesidad(
+        primera["id"],
+        "otra",
+        adjuntos=[adjunto("otro.txt", b"cuatro")],
+        clave_reintento="k-resp",
+    )
+    assert repetida_r["id"] == respuesta["id"]
+    assert repetida_r["reintento"] is True
+    assert repetida_r["vigente"] is False
+    assert contar(estado)["respuestas"] == 0
+    assert contar(estado)["adjuntos"] == 0
+
+    # Al vencer la caducidad original del contenido retirado, la caché se
+    # purga y la clave puede reutilizarse para una publicación nueva.
+    reloj.poner(primera["caduca"])
+    nueva = ana_reiniciado.publicar_necesidad(
+        "nueva", "contenido nuevo", clave_reintento="k-pub"
+    )
+    assert nueva["id"] != primera["id"]
+    assert nueva["reintento"] is False
+    assert "vigente" not in nueva
+
+
 def test_reintento_tras_caducidad_no_devuelve_contenido_vencido(tmp_path):
     estado = tmp_path / "estado"
     reloj = Reloj(1000.0)

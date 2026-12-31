@@ -439,16 +439,11 @@ class Tablon:
                     "retirada": True,
                     "reintento": False,
                 }
-                # Cualquier caché de reintento de la solicitud o de sus
-                # respuestas desaparece con ella; solo se conserva el de esta
-                # retirada.
-                con.execute(
-                    """
-                    DELETE FROM claves_reintento
-                    WHERE comunidad = ? AND entidad_id = ?
-                    """,
-                    (comunidad, identificador),
-                )
+                # La caché de reintento de la solicitud, sus ediciones y sus
+                # respuestas se conserva hasta la caducidad original: así un
+                # reenvío perdido tras la retirada devuelve el mismo resultado
+                # con vigente=False y no resucita ni recrea nada. La limpieza
+                # determinista la purga al vencer (caduca <= ahora).
                 self._guardar_clave(
                     con,
                     comunidad,
