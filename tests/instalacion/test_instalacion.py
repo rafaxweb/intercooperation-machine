@@ -988,3 +988,40 @@ def test_instalar_sin_estado_usa_defecto_del_servicio(tmp_path):
     ).resolve()
     assert instalado["estado"] == str(esperado)
     assert esperado.is_dir()
+
+
+def test_revertir_rechazado_con_wal_pendiente_no_toca_el_estado(tmp_path):
+    estado, destino, _, _ = _instalar_010_y_actualizar_020(tmp_path)
+    ruta_db = estado / "tablon.db"
+    guion = (
+        "import os, sqlite3, sys\n"
+        "con = sqlite3.connect(sys.argv[1])\n"
+        "con.execute('PRAGMA journal_mode=WAL')\n"
+        "con.execute('PRAGMA user_version=2')\n"
+        "con.execute('CREATE TABLE t(x)')\n"
+        "con.execute('INSERT INTO t VALUES (1)')\n"
+        "con.commit()\n"
+        "os._exit(0)\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", guion, str(ruta_db)],
+        check=True,
+        timeout=30,
+    )
+    assert (estado / "tablon.db-wal").is_file()
+    assert (estado / "tablon.db-shm").is_file()
+    antes = _huella_estado(estado)
+
+    proceso, datos = _gestor(
+        "revertir",
+        "--destino",
+        str(destino),
+        check=False,
+        env={"COOPERACION_ESTADO": ""},
+    )
+    assert proceso.returncode == 1
+    assert datos["ok"] is False
+    assert "esquema" in datos["error"] and "incompatible" in datos["error"]
+    assert _huella_estado(estado) == antes
+    assert (estado / "tablon.db-wal").is_file()
+    assert (estado / "tablon.db-shm").is_file()

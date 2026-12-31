@@ -193,11 +193,12 @@ def _comprobar_bloqueo_estado(ruta: Path) -> None:
 
 
 def _esquema_estado(estado: str | os.PathLike | None) -> int:
-    """Lee ``PRAGMA user_version`` del tablon.db del estado.
+    """Lee ``PRAGMA user_version`` del tablon.db del estado sin mutarlo.
 
     Una base ausente se considera desconocida/virgen (esquema 0). Una base
     presente pero bloqueada, ilegible o corrupta falla en cerrado con
-    ``GestorError``: no se asume esquema 1.
+    ``GestorError``: no se asume esquema 1 ni se abre en lectura/escritura,
+    de modo que no se ejecuta checkpoint ni se borran ``-wal``/``-shm``.
     """
     if not estado:
         return 0
@@ -206,14 +207,30 @@ def _esquema_estado(estado: str | os.PathLike | None) -> int:
         return 0
     _comprobar_bloqueo_estado(ruta)
     try:
-        con = sqlite3.connect(str(ruta), timeout=1.0)
-        try:
-            fila = con.execute("PRAGMA user_version").fetchone()
-        finally:
-            con.close()
-    except sqlite3.Error as exc:
+        with tempfile.TemporaryDirectory(prefix="cooperacion-esquema-") as temporal:
+            copia = Path(temporal) / "tablon.db"
+            for sufijo in ("", "-wal", "-shm"):
+                origen = Path(str(ruta) + sufijo)
+                if not origen.is_file():
+                    continue
+                destino = Path(str(copia) + sufijo)
+                shutil.copyfile(origen, destino)
+                os.chmod(destino, 0o600)
+            try:
+                con = sqlite3.connect(str(copia), timeout=1.0)
+                try:
+                    fila = con.execute("PRAGMA user_version").fetchone()
+                finally:
+                    con.close()
+            except sqlite3.Error as exc:
+                raise GestorError(
+                    f"la base de estado {ruta} es ilegible o está corrupta: {exc}"
+                ) from None
+    except GestorError:
+        raise
+    except OSError as exc:
         raise GestorError(
-            f"la base de estado {ruta} es ilegible o está corrupta: {exc}"
+            f"no se pudo leer la base de estado {ruta}: {exc}"
         ) from None
     if fila is None or not isinstance(fila[0], int) or fila[0] < 0:
         raise GestorError(
