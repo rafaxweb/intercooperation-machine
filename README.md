@@ -134,7 +134,7 @@ Aprendedor ni perfil vivo**. Estructura instalada:
   actual -> versiones/<version>
   bin/cooperacion-mcp     lanzador stdio (respeta COOPERACION_ESTADO si existe)
   instalacion.json        versión activa, interfaz, historial y ruta de estado
-  estado/                 por defecto; nunca se toca al actualizar/revertir
+                          (por defecto ~/.local/state/aprendedor-cooperacion)
 ```
 
 ### Instalar en limpio
@@ -257,8 +257,10 @@ caducidad de 24 h.
   del servicio, no como herramienta MCP.
 - **Distribución**: sin dependencias externas; el empaquetado es un directorio
   versionado con `MANIFIESTO.json` de huellas SHA-256; no se usa `pip` ni
-  `uv` en tiempo de ejecución. El lanzador fija por defecto el estado de la
-  instalación, pero `COOPERACION_ESTADO` del host tiene prioridad. La reversión
+  `uv` en tiempo de ejecución. El gestor resuelve el estado con
+  `COOPERACION_ESTADO` o, si no existe, con el valor por defecto
+  `~/.local/state/aprendedor-cooperacion`; el lanzador respeta
+  `COOPERACION_ESTADO` del host con prioridad. La reversión
   usa un historial lineal de versiones activadas y no toca el estado. La
   compatibilidad de esquema es explícita: el esquema v2 solo lo admiten
   paquetes ≥0.2.0 (`VERSION_ESQUEMA`/`esquema` en el manifiesto); las

@@ -30,6 +30,7 @@ from pathlib import Path
 
 NOMBRE_MANIFIESTO = "MANIFIESTO.json"
 NOMBRE_INSTALACION = "instalacion.json"
+ESTADO_POR_DEFECTO = "~/.local/state/aprendedor-cooperacion"
 _RE_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _RE_SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 
@@ -136,6 +137,27 @@ def _esquema_instalado(destino: Path, version: str) -> int:
     if ruta.is_file():
         return _esquema_manifiesto(_leer_json(ruta))
     return _esquema_en(version_dir)
+
+
+def _resolver_estado(
+    estado: str | os.PathLike | None = None,
+    *,
+    por_defecto: str | os.PathLike | None = None,
+) -> Path:
+    """Resuelve el directorio de estado como el lanzador y el servicio.
+
+    Prioridad: argumento explícito, ``COOPERACION_ESTADO`` del entorno y,
+    si no hay ninguno, el de la instalación o el valor por defecto del
+    servicio (``~/.local/state/aprendedor-cooperacion``).
+    """
+    if estado is not None and str(estado).strip():
+        return Path(estado).expanduser().resolve()
+    entorno = os.environ.get("COOPERACION_ESTADO", "").strip()
+    if entorno:
+        return Path(entorno).expanduser().resolve()
+    if por_defecto is not None and str(por_defecto).strip():
+        return Path(por_defecto).expanduser().resolve()
+    return Path(ESTADO_POR_DEFECTO).expanduser().resolve()
 
 
 def _comprobar_bloqueo_estado(ruta: Path) -> None:
@@ -403,11 +425,7 @@ def instalar(
     version = manifiesto["version"]
     version_interfaz = manifiesto["version_interfaz"]
     esquema = manifiesto["esquema"]
-    estado_path = (
-        Path(estado).expanduser().resolve()
-        if estado is not None
-        else (destino / "estado").resolve()
-    )
+    estado_path = _resolver_estado(estado)
     _comprobar_esquema(
         destino_version=version,
         esquema_destino=esquema,
@@ -480,7 +498,9 @@ def actualizar(destino: str | os.PathLike, bundle: str | os.PathLike) -> dict:
         destino_version=nueva_version,
         esquema_destino=nueva_esquema,
         esquema_actual=_esquema_instalado(destino, version_actual),
-        esquema_bd=_esquema_estado(instalacion.get("estado")),
+        esquema_bd=_esquema_estado(
+            _resolver_estado(None, por_defecto=instalacion.get("estado"))
+        ),
     )
     version_dir = destino / "versiones" / nueva_version
     reutilizar = version_dir.exists()
@@ -587,7 +607,9 @@ def revertir(
         destino_version=objetivo,
         esquema_destino=esquema,
         esquema_actual=_esquema_instalado(destino, version_actual),
-        esquema_bd=_esquema_estado(instalacion.get("estado")),
+        esquema_bd=_esquema_estado(
+            _resolver_estado(None, por_defecto=instalacion.get("estado"))
+        ),
     )
     _cambiar_actual(destino, objetivo)
     nueva_instalacion = dict(instalacion)

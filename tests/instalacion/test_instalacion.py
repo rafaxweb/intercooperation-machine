@@ -22,13 +22,22 @@ import pytest
 from tests.apoyo import RAIZ, adjunto, contar, escribir_padron
 
 
-def _gestor(*argumentos: str, check: bool = True) -> tuple[subprocess.CompletedProcess, dict]:
+def _gestor(
+    *argumentos: str,
+    check: bool = True,
+    env: dict[str, str] | None = None,
+) -> tuple[subprocess.CompletedProcess, dict]:
+    entorno = None
+    if env is not None:
+        entorno = os.environ.copy()
+        entorno.update(env)
     proceso = subprocess.run(
         [sys.executable, str(RAIZ / "distribucion" / "gestor.py"), *argumentos],
         capture_output=True,
         text=True,
         check=False,
         timeout=120,
+        env=entorno,
     )
     try:
         datos = json.loads(proceso.stdout.strip().splitlines()[-1])
@@ -783,6 +792,8 @@ def test_revertir_fallo_al_persistir_no_deja_estado_divergente(tmp_path):
         str(bundle_020),
         "--destino",
         str(destino),
+        "--estado",
+        str(tmp_path / "estado"),
     )
 
     fuente_021 = _copiar_fuente(tmp_path / "fuente-0.2.1", "0.2.1")
@@ -913,3 +924,67 @@ def test_instalar_con_base_corrupta_falla_en_cerrado(tmp_path):
     assert datos["ok"] is False
     assert "ilegible" in datos["error"] or "corrupta" in datos["error"]
     assert not (destino / "instalacion.json").exists()
+
+
+def test_instalar_sin_estado_respeta_cooperacion_estado(tmp_path):
+    estado = tmp_path / "estado-entorno"
+    _crear_base_esquema(estado, 2)
+    bundle_010 = _empaquetar_010(tmp_path)
+    destino = tmp_path / "instalacion"
+    entorno = {"COOPERACION_ESTADO": str(estado)}
+
+    proceso, datos = _gestor(
+        "instalar",
+        "--bundle",
+        str(bundle_010),
+        "--destino",
+        str(destino),
+        check=False,
+        env=entorno,
+    )
+    assert proceso.returncode == 1
+    assert datos["ok"] is False
+    assert "esquema" in datos["error"] and "incompatible" in datos["error"]
+    assert not (destino / "instalacion.json").exists()
+
+    bundle_020 = tmp_path / "bundle-0.2.0"
+    _gestor("empaquetar", "--origen", str(RAIZ), "--salida", str(bundle_020))
+    _, instalado = _gestor(
+        "instalar",
+        "--bundle",
+        str(bundle_020),
+        "--destino",
+        str(destino),
+        env=entorno,
+    )
+    esperado = str(estado.resolve())
+    assert instalado["estado"] == esperado
+    instalacion = json.loads(
+        (destino / "instalacion.json").read_text(encoding="utf-8")
+    )
+    assert instalacion["estado"] == esperado
+    lanzador = (destino / "bin" / "cooperacion-mcp").read_text(encoding="utf-8")
+    assert esperado in lanzador
+
+
+def test_instalar_sin_estado_usa_defecto_del_servicio(tmp_path):
+    bundle_020 = tmp_path / "bundle-0.2.0"
+    _gestor("empaquetar", "--origen", str(RAIZ), "--salida", str(bundle_020))
+    destino = tmp_path / "instalacion"
+    identidad = {
+        "COOPERACION_ESTADO": "",
+        "HOME": str(tmp_path / "home"),
+    }
+    _, instalado = _gestor(
+        "instalar",
+        "--bundle",
+        str(bundle_020),
+        "--destino",
+        str(destino),
+        env=identidad,
+    )
+    esperado = (
+        tmp_path / "home" / ".local" / "state" / "aprendedor-cooperacion"
+    ).resolve()
+    assert instalado["estado"] == str(esperado)
+    assert esperado.is_dir()
