@@ -215,6 +215,7 @@ def test_c08_instalacion_actualizacion_fallo_reversion_y_recuperacion(tmp_path):
     assert manifiesto["ok"] is True
     assert manifiesto["version"] == "0.1.0"
     assert manifiesto["version_interfaz"] == "1.0.0"
+    assert manifiesto["esquema"] == 1
 
     destino = tmp_path / "instalacion"
     _, instalado = _gestor(
@@ -276,6 +277,7 @@ def test_c08_instalacion_actualizacion_fallo_reversion_y_recuperacion(tmp_path):
         "empaquetar", "--origen", str(RAIZ), "--salida", str(bundle_020)
     )
     assert manifiesto_020["version"] == "0.2.0"
+    assert manifiesto_020["esquema"] == 2
     _, actualizado = _gestor(
         "actualizar", "--destino", str(destino), "--bundle", str(bundle_020)
     )
@@ -328,14 +330,22 @@ def test_c08_instalacion_actualizacion_fallo_reversion_y_recuperacion(tmp_path):
     ] == "0.2.0"
     assert _huella_estado(estado) == estado_antes
 
-    # 7. Reversión a 0.1.0 y recuperación del servicio sin resucitar vencidos.
-    _, revertido = _gestor("revertir", "--destino", str(destino))
-    assert revertido["version_actual"] == "0.1.0"
-    assert revertido["historial"] == ["0.1.0"]
-    assert (destino / "actual").resolve() == (destino / "versiones" / "0.1.0").resolve()
+    # 7. Frontera de esquema: revertir a 0.1.0 (esquema 1) sobre 0.2.0
+    # (esquema 2) se rechaza sin tocar nada y deja 0.2.0 operativo.
+    proceso, rechazo = _gestor(
+        "revertir", "--destino", str(destino), check=False
+    )
+    assert proceso.returncode == 1
+    assert rechazo["ok"] is False
+    assert "esquema" in rechazo["error"] and "incompatible" in rechazo["error"]
+    assert json.loads((destino / "instalacion.json").read_text(encoding="utf-8"))[
+        "version_actual"
+    ] == "0.2.0"
+    assert (destino / "actual").resolve() == (destino / "versiones" / "0.2.0").resolve()
     assert _huella_estado(estado) == estado_antes
     proceso, comprobado = _gestor("comprobar", "--destino", str(destino))
     assert proceso.returncode == 0 and comprobado["ok"] is True
+    assert comprobado["version_actual"] == "0.2.0"
 
     recuperado = ServicioLanzado(lanzador, estado, "ana", "c1")
     try:
@@ -564,97 +574,63 @@ def test_c08_actualizacion_y_reversion_reales_010_020_sin_error_interno(tmp_path
         con.close()
     estado_020 = _huella_estado(estado)
 
-    # Revertir a 0.1.0 no toca el estado y permite operar sobre la base v2
-    # sin ERROR_INTERNO ni perder datos vigentes ni resucitar vencidos.
-    _, revertido = _gestor("revertir", "--destino", str(destino))
-    assert revertido["version_actual"] == "0.1.0"
-    assert revertido["historial"] == ["0.1.0"]
+    # Revertir a 0.1.0 (esquema 1) sobre la base v2 se rechaza limpiamente:
+    # no cambia enlace, manifiesto ni estado, y 0.2.0 sigue operativo.
+    proceso, rechazo = _gestor(
+        "revertir", "--destino", str(destino), check=False
+    )
+    assert proceso.returncode == 1
+    assert rechazo["ok"] is False
+    assert "esquema" in rechazo["error"] and "incompatible" in rechazo["error"]
+    assert json.loads((destino / "instalacion.json").read_text(encoding="utf-8"))[
+        "version_actual"
+    ] == "0.2.0"
+    assert json.loads((destino / "instalacion.json").read_text(encoding="utf-8"))[
+        "historial"
+    ] == ["0.1.0", "0.2.0"]
+    assert (destino / "actual").resolve() == (destino / "versiones" / "0.2.0").resolve()
     assert _huella_estado(estado) == estado_020
 
-    antiguo = ServicioLanzado(lanzador, estado, "ana", "c1", caducidad_horas="24")
+    moderno = ServicioLanzado(lanzador, estado, "ana", "c1", caducidad_horas="24")
     try:
-        antiguo.initialize()
-        consulta_v1, error = antiguo.llamar(
+        moderno.initialize()
+        consulta_v1, error = moderno.llamar(
             "consultar_necesidad", {"necesidad_id": v1["id"]}
         )
         assert not error
         assert consulta_v1["necesidad"]["titulo"] == "vigente en 0.1.0"
-        consulta_v2, error = antiguo.llamar(
+        consulta_v2, error = moderno.llamar(
             "consultar_necesidad", {"necesidad_id": v2["id"]}
         )
         assert not error
         assert consulta_v2["necesidad"]["titulo"] == "vigente en 0.2.0"
-        _, error = antiguo.llamar(
+        _, error = moderno.llamar(
             "consultar_necesidad", {"necesidad_id": id_vencida}
         )
         assert error
-
-        nueva, error = antiguo.llamar(
+        repetida, error = moderno.llamar(
             "publicar_necesidad",
             {
-                "titulo": "publicada tras revertir",
-                "cuerpo": "0.1.0 sobre base v2",
-                "adjuntos": [adjunto("revertida.txt", b"ok")],
-                "clave_reintento": "k-revert",
-            },
-        )
-        assert not error
-        assert nueva["reintento"] is False
-        repetida, error = antiguo.llamar(
-            "publicar_necesidad",
-            {
-                "titulo": "publicada tras revertir",
-                "cuerpo": "0.1.0 sobre base v2",
-                "clave_reintento": "k-revert",
+                "titulo": "vigente en 0.2.0",
+                "cuerpo": "datos v2",
+                "clave_reintento": "k-v2",
             },
         )
         assert not error
         assert repetida["reintento"] is True
-        assert repetida["id"] == nueva["id"]
-        _, error = antiguo.llamar(
-            "responder_necesidad",
-            {
-                "necesidad_id": nueva["id"],
-                "cuerpo": "respuesta tras revertir",
-                "clave_reintento": "rk-revert",
-            },
-        )
-        assert not error
-        boletines, error = antiguo.llamar("consultar_boletines")
+        assert repetida["id"] == v2["id"]
+        assert repetida["vigente"] is True
+        boletines, error = moderno.llamar("consultar_boletines")
         assert not error
         assert [b["novedades"] for b in boletines["boletines"]] == [
             ["boletín vigente v1"]
         ]
     finally:
-        antiguo.cerrar()
+        moderno.cerrar()
 
     almacen = contar(estado)
-    assert almacen["necesidades"] == 3
-    assert almacen["adjuntos"] == 3
-
-    # Reactualizar al 0.2.0 ya instalado (inactivo) reactiva la versión y
-    # encuentra las claves que escribió 0.1.0 sobre la base v2.
-    _, reactualizado = _gestor(
-        "actualizar", "--destino", str(destino), "--bundle", str(bundle_020)
-    )
-    assert reactualizado["version_actual"] == "0.2.0"
-    assert reactualizado["historial"] == ["0.1.0", "0.2.0"]
-    moderno = ServicioLanzado(lanzador, estado, "ana", "c1", caducidad_horas="24")
-    try:
-        moderno.initialize()
-        reintento = moderno.llamar(
-            "publicar_necesidad",
-            {
-                "titulo": "publicada tras revertir",
-                "cuerpo": "0.1.0 sobre base v2",
-                "clave_reintento": "k-revert",
-            },
-        )[0]
-        assert reintento["reintento"] is True
-        assert reintento["id"] == nueva["id"]
-        assert reintento["vigente"] is True
-    finally:
-        moderno.cerrar()
+    assert almacen["necesidades"] == 2
+    assert almacen["adjuntos"] == 2
 
 
 def _instalar_010_y_actualizar_020(tmp_path):
@@ -684,165 +660,111 @@ def _instalar_010_y_actualizar_020(tmp_path):
     return estado, destino, lanzador, bundle_020
 
 
-def test_c08_reversion_010_retira_con_clave_sin_error_interno(tmp_path):
+def test_c08_reversion_entre_versiones_compatibles_020_021(tmp_path):
     estado, destino, lanzador, _ = _instalar_010_y_actualizar_020(tmp_path)
+
     moderno = ServicioLanzado(lanzador, estado, "ana", "c1", caducidad_horas="24")
     try:
         moderno.initialize()
-        para_retirar, error = moderno.llamar(
+        publicada, error = moderno.llamar(
             "publicar_necesidad",
             {
-                "titulo": "se retira tras revertir",
-                "cuerpo": "0.2.0",
-                "clave_reintento": "k-ret-v2",
+                "titulo": "compatible 0.2.0",
+                "cuerpo": "contenido 0.2.0",
+                "clave_reintento": "k-compat",
             },
+        )
+        assert not error
+        _, error = moderno.llamar(
+            "publicar_boletin", {"novedades": ["boletín compatible"]}
         )
         assert not error
     finally:
         moderno.cerrar()
 
-    _, revertido = _gestor("revertir", "--destino", str(destino))
-    assert revertido["version_actual"] == "0.1.0"
-
-    antiguo = ServicioLanzado(lanzador, estado, "ana", "c1", caducidad_horas="24")
-    try:
-        antiguo.initialize()
-        # B2: 0.1.0 retira con clave sobre base v2 sin ERROR_INTERNO y sin
-        # dejar la solicitud visible; el reintento es idempotente.
-        retirada, error = antiguo.llamar(
-            "retirar_necesidad",
-            {"necesidad_id": para_retirar["id"], "clave_reintento": "ret-v2"},
-        )
-        assert not error, retirada
-        assert retirada["retirada"] is True
-        _, error = antiguo.llamar(
-            "consultar_necesidad", {"necesidad_id": para_retirar["id"]}
-        )
-        assert error
-        listado, error = antiguo.llamar("listar_necesidades")
-        assert not error
-        assert para_retirar["id"] not in {n["id"] for n in listado["necesidades"]}
-        repetida, error = antiguo.llamar(
-            "retirar_necesidad",
-            {"necesidad_id": para_retirar["id"], "clave_reintento": "ret-v2"},
-        )
-        assert not error, repetida
-        assert repetida["reintento"] is True
-        assert repetida["vigente"] is False
-    finally:
-        antiguo.cerrar()
-
-
-def test_c08_reversion_010_no_filtra_vencido_ni_comunidad(tmp_path):
-    estado, destino, lanzador, bundle_020 = _instalar_010_y_actualizar_020(tmp_path)
-
-    moderno = ServicioLanzado(lanzador, estado, "ana", "c1", caducidad_horas="24")
-    try:
-        moderno.initialize()
-        solo_c1, error = moderno.llamar(
-            "publicar_necesidad",
-            {
-                "titulo": "solo en c1",
-                "cuerpo": "contenido privado de c1",
-                "clave_reintento": "k-comunidad",
-            },
-        )
-        assert not error
-    finally:
-        moderno.cerrar()
-
-    # Otra publicación de 0.2.0 con caducidad corta queda vencida antes de
-    # revertir, con su clave aún en la base.
-    corto = ServicioLanzado(lanzador, estado, "ana", "c1", caducidad_horas="0.0002")
-    try:
-        corto.initialize()
-        vencida, error = corto.llamar(
-            "publicar_necesidad",
-            {
-                "titulo": "vencida en 0.2.0",
-                "cuerpo": "cuerpo vencido privado",
-                "clave_reintento": "k-vencida-02",
-            },
-        )
-        assert not error
-    finally:
-        corto.cerrar()
-    time.sleep(0.9)
-
-    _, revertido = _gestor("revertir", "--destino", str(destino))
-    assert revertido["version_actual"] == "0.1.0"
-
-    antiguo_c1 = ServicioLanzado(lanzador, estado, "ana", "c1", caducidad_horas="24")
-    try:
-        antiguo_c1.initialize()
-        # B3: el lector antiguo no devuelve el cuerpo de la publicación
-        # vencida (ya purgada): publica de nuevo, sin reintento ni cuerpo viejo.
-        nueva, error = antiguo_c1.llamar(
-            "publicar_necesidad",
-            {
-                "titulo": "nueva tras vencer",
-                "cuerpo": "cuerpo nuevo",
-                "clave_reintento": "k-vencida-02",
-            },
-        )
-        assert not error, nueva
-        assert nueva["reintento"] is False
-        assert nueva["id"] != vencida["id"]
-        assert nueva["cuerpo"] == "cuerpo nuevo"
-        assert "vigente" not in nueva
-        _, error = antiguo_c1.llamar(
-            "consultar_necesidad", {"necesidad_id": vencida["id"]}
-        )
-        assert error
-    finally:
-        antiguo_c1.cerrar()
-
-    # B3: el mismo perfil en c2 no recibe ID ni cuerpo de la publicación de c1.
-    antiguo_c2 = ServicioLanzado(lanzador, estado, "ana", "c2", caducidad_horas="24")
-    try:
-        antiguo_c2.initialize()
-        en_c2, error = antiguo_c2.llamar(
-            "publicar_necesidad",
-            {
-                "titulo": "en c2",
-                "cuerpo": "texto de c2",
-                "clave_reintento": "k-comunidad",
-            },
-        )
-        assert not error, en_c2
-        assert en_c2["reintento"] is False
-        assert en_c2["id"] != solo_c1["id"]
-        assert en_c2["cuerpo"] == "texto de c2"
-        listado, error = antiguo_c2.llamar("listar_necesidades")
-        assert not error
-        assert {n["id"] for n in listado["necesidades"]} == {en_c2["id"]}
-        assert solo_c1["id"] not in {n["id"] for n in listado["necesidades"]}
-    finally:
-        antiguo_c2.cerrar()
-
-    # Volver a 0.2.0 normaliza las claves escritas por 0.1.0 y conserva la
-    # idempotencia de la publicación de c2.
-    _, reactualizado = _gestor(
-        "actualizar", "--destino", str(destino), "--bundle", str(bundle_020)
+    # Actualizar a un 0.2.1 sintético con el mismo esquema 2.
+    fuente_021 = _copiar_fuente(tmp_path / "fuente-0.2.1", "0.2.1")
+    bundle_021 = tmp_path / "bundle-0.2.1"
+    _, manifiesto_021 = _gestor(
+        "empaquetar", "--origen", str(fuente_021), "--salida", str(bundle_021)
     )
-    assert reactualizado["version_actual"] == "0.2.0"
-    moderno_c2 = ServicioLanzado(lanzador, estado, "ana", "c2", caducidad_horas="24")
+    assert manifiesto_021["version"] == "0.2.1"
+    assert manifiesto_021["esquema"] == 2
+    estado_antes = _huella_estado(estado)
+    _, actualizado = _gestor(
+        "actualizar", "--destino", str(destino), "--bundle", str(bundle_021)
+    )
+    assert actualizado["version_actual"] == "0.2.1"
+    assert actualizado["esquema"] == 2
+    assert actualizado["historial"] == ["0.1.0", "0.2.0", "0.2.1"]
+    assert _huella_estado(estado) == estado_antes
+
+    en_021 = ServicioLanzado(lanzador, estado, "ana", "c1", caducidad_horas="24")
     try:
-        moderno_c2.initialize()
-        reintento, error = moderno_c2.llamar(
+        en_021.initialize()
+        reintento, error = en_021.llamar(
             "publicar_necesidad",
             {
-                "titulo": "en c2",
-                "cuerpo": "texto de c2",
-                "clave_reintento": "k-comunidad",
+                "titulo": "compatible 0.2.0",
+                "cuerpo": "contenido 0.2.0",
+                "clave_reintento": "k-compat",
             },
         )
-        assert not error, reintento
+        assert not error
         assert reintento["reintento"] is True
-        assert reintento["id"] == en_c2["id"]
-        assert reintento["vigente"] is True
+        assert reintento["id"] == publicada["id"]
+        segunda, error = en_021.llamar(
+            "publicar_necesidad",
+            {
+                "titulo": "compatible 0.2.1",
+                "cuerpo": "contenido 0.2.1",
+                "clave_reintento": "k-compat-021",
+            },
+        )
+        assert not error
+        assert segunda["reintento"] is False
     finally:
-        moderno_c2.cerrar()
+        en_021.cerrar()
+    estado_021 = _huella_estado(estado)
+
+    # Revertir entre dos versiones compatibles sí funciona y no toca el estado.
+    _, revertido = _gestor("revertir", "--destino", str(destino))
+    assert revertido["version_actual"] == "0.2.0"
+    assert revertido["esquema"] == 2
+    assert revertido["historial"] == ["0.1.0", "0.2.0"]
+    assert (destino / "actual").resolve() == (destino / "versiones" / "0.2.0").resolve()
+    assert _huella_estado(estado) == estado_021
+    proceso, comprobado = _gestor("comprobar", "--destino", str(destino))
+    assert proceso.returncode == 0 and comprobado["version_actual"] == "0.2.0"
+    assert comprobado["esquema"] == 2
+
+    en_020 = ServicioLanzado(lanzador, estado, "ana", "c1", caducidad_horas="24")
+    try:
+        en_020.initialize()
+        listado, error = en_020.llamar("listar_necesidades")
+        assert not error
+        assert {n["id"] for n in listado["necesidades"]} == {
+            publicada["id"],
+            segunda["id"],
+        }
+        reintento_021, error = en_020.llamar(
+            "publicar_necesidad",
+            {
+                "titulo": "compatible 0.2.1",
+                "cuerpo": "contenido 0.2.1",
+                "clave_reintento": "k-compat-021",
+            },
+        )
+        assert not error
+        assert reintento_021["reintento"] is True
+        assert reintento_021["id"] == segunda["id"]
+        boletines, error = en_020.llamar("consultar_boletines")
+        assert not error
+        assert [b["novedades"] for b in boletines["boletines"]] == [
+            ["boletín compatible"]
+        ]
+    finally:
+        en_020.cerrar()
 
 
 def test_revertir_fallo_al_persistir_no_deja_estado_divergente(tmp_path):
@@ -850,26 +772,26 @@ def test_revertir_fallo_al_persistir_no_deja_estado_divergente(tmp_path):
 
     destino = tmp_path / "instalacion"
 
-    fuente_010 = _materializar_010(tmp_path / "fuente-0.1.0")
-    bundle_010 = tmp_path / "bundle-0.1.0"
-    _gestor(
-        "empaquetar", "--origen", str(fuente_010), "--salida", str(bundle_010)
-    )
-    _gestor(
-        "instalar",
-        "--bundle",
-        str(bundle_010),
-        "--destino",
-        str(destino),
-    )
-
     fuente_020 = _copiar_fuente(tmp_path / "fuente-0.2.0", "0.2.0")
     bundle_020 = tmp_path / "bundle-0.2.0"
     _gestor(
         "empaquetar", "--origen", str(fuente_020), "--salida", str(bundle_020)
     )
     _gestor(
-        "actualizar", "--destino", str(destino), "--bundle", str(bundle_020)
+        "instalar",
+        "--bundle",
+        str(bundle_020),
+        "--destino",
+        str(destino),
+    )
+
+    fuente_021 = _copiar_fuente(tmp_path / "fuente-0.2.1", "0.2.1")
+    bundle_021 = tmp_path / "bundle-0.2.1"
+    _gestor(
+        "empaquetar", "--origen", str(fuente_021), "--salida", str(bundle_021)
+    )
+    _gestor(
+        "actualizar", "--destino", str(destino), "--bundle", str(bundle_021)
     )
 
     enlace_antes = (destino / "actual").resolve()
@@ -889,10 +811,10 @@ def test_revertir_fallo_al_persistir_no_deja_estado_divergente(tmp_path):
     finally:
         gestor._escribir_json = original
 
-    # Enlace y manifiesto siguen apuntando ambos a 0.2.0.
+    # Enlace y manifiesto siguen apuntando ambos a 0.2.1.
     assert (destino / "actual").resolve() == enlace_antes
     assert (destino / "actual").resolve() == (
-        destino / "versiones" / "0.2.0"
+        destino / "versiones" / "0.2.1"
     ).resolve()
     assert (
         destino / "instalacion.json"
@@ -900,4 +822,4 @@ def test_revertir_fallo_al_persistir_no_deja_estado_divergente(tmp_path):
     proceso, comprobado = _gestor("comprobar", "--destino", str(destino))
     assert proceso.returncode == 0
     assert comprobado["ok"] is True
-    assert comprobado["version_actual"] == "0.2.0"
+    assert comprobado["version_actual"] == "0.2.1"

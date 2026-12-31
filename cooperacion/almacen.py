@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-from .contrato import ErrorCooperacion
+from .contrato import VERSION_ESQUEMA, ErrorCooperacion
 
 BUSY_TIMEOUT_MS = 5000
 
@@ -625,7 +625,7 @@ class Almacen:
                     con.execute(TRIGGER_CLAVES_REINTENTO_CADUCIDAD)
                     con.execute(TRIGGER_CLAVES_REINTENTO_RETIRADA)
                     con.execute(INDICE_CLAVES_REINTENTO)
-                    con.execute("PRAGMA user_version = 2")
+                    con.execute(f"PRAGMA user_version = {int(VERSION_ESQUEMA)}")
                     con.execute("COMMIT")
                 except BaseException:
                     try:

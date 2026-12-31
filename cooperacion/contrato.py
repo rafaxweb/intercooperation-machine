@@ -15,6 +15,10 @@ from dataclasses import dataclass
 VERSION_INTERFAZ = "1.0.0"
 NOMBRE_SERVIDOR = "cooperacion"
 VERSION_APLICACION = "0.2.0"
+# Máximo esquema de base de datos que esta versión del código entiende y
+# escribe. La distribución rechaza instalar/revertir a paquetes que declaren
+# un máximo inferior al esquema ya activo.
+VERSION_ESQUEMA = 2
 
 # Revisiones del protocolo MCP con handshake ``initialize`` que entiende el
 # servidor; se prefiere la más reciente (mismo criterio que crisol-lab).

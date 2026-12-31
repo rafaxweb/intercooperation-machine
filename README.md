@@ -171,18 +171,23 @@ python3 distribucion/gestor.py comprobar --destino /opt/cooperacion-mcp --requie
 
 - La actualización valida huellas, importa en un directorio de staging,
   comprueba que el número mayor de `VERSION_INTERFAZ` coincide con el
-  instalado y solo entonces cambia `actual` de forma atómica. El historial de
-  versiones activadas queda en `instalacion.json`; si la versión ya estaba
+  instalado y solo entonces cambia `actual` de forma atómica. También exige
+  un **esquema compatible**: cada paquete declara su esquema máximo soportado
+  (`VERSION_ESQUEMA`, campo `esquema` del manifiesto y `pyproject.toml`); el
+  0.1.0 histórico declara implícitamente esquema 1 y 0.2.0 declara esquema 2.
+  No se instala ni actualiza a un paquete cuyo máximo sea inferior al esquema
+  activo o al `PRAGMA user_version` del `tablon.db` del estado. El historial
+  de versiones activadas queda en `instalacion.json`; si la versión ya estaba
   instalada pero inactiva (tras revertir), se verifica y reactiva sin
   recopiarla.
-- `comprobar` verifica el enlace `actual`, las huellas del manifiesto y la
-  interfaz importada. Con `--requiere` devuelve código 1 si el número mayor no
-  es compatible.
+- `comprobar` verifica el enlace `actual`, las huellas del manifiesto, la
+  interfaz importada y que el esquema importado coincide con el manifiesto.
+  Con `--requiere` devuelve código 1 si el número mayor no es compatible.
 - El estado (`tablon.db`, `padron.json`) está fuera de `versiones/` y no se
   modifica en ninguna actualización, fallo o reversión.
-- Un fallo de actualización (huella alterada, importación rota o interfaz
-  incompatible) devuelve código 1 y deja activa la versión anterior sin
-  cambios en el estado.
+- Un fallo de actualización (huella alterada, importación rota, interfaz o
+  esquema incompatible) devuelve código 1 y deja activa la versión anterior
+  sin cambios en el estado.
 
 ### Revertir y recuperar el servicio
 
@@ -195,13 +200,18 @@ python3 distribucion/gestor.py comprobar --destino /opt/cooperacion-mcp
 `revertir` cambia `actual` a la versión anterior del historial (o a `--a
 <version>` si está instalada) y conserva el estado. El lanzador apunta al
 enlace `actual`, no a una versión fija, así que tras actualizar o revertir
-arranca la versión activa. El esquema v2 acepta escrituras del código 0.1.0
-(columnas con valor por defecto y disparador que resuelve comunidad, entidad
-y caducidad), y la migración v1→v2 conserva las claves de reintento de
-entidades vigentes, de modo que 0.1.0 puede volver a operar sobre una base ya
-migrada sin `ERROR_INTERNO` ni duplicar envíos. Al arrancar, el servicio
-ejecuta la limpieza determinista: el contenido vencido se purga y no se
-reactiva al revertir; los boletines vigentes se conservan porque no tienen
+arranca la versión activa.
+
+**Frontera de compatibilidad de esquema**: el esquema v2 exige versión
+≥0.2.0. El código 0.1.0 es anterior a la comunidad y la caducidad por clave
+de reintento y no puede sostener el aislamiento ni la idempotencia del esquema
+v2, así que revertir 0.2.0→0.1.0 (o actualizar 0.2.0→0.1.0) se **rechaza**
+con código 1 y un error claro `esquema incompatible` **sin tocar el enlace,
+`instalacion.json` ni el estado**; el servicio 0.2.0 sigue instalado y
+operativo. Una reversión entre versiones compatibles con el mismo esquema
+—por ejemplo 0.2.1→0.2.0— sí funciona y conserva el estado. Al arrancar, el
+servicio ejecuta la limpieza determinista: el contenido vencido se purga y no
+se reactiva al revertir; los boletines vigentes se conservan porque no tienen
 caducidad de 24 h.
 
 ## Decisiones tomadas dentro de lo permitido
@@ -249,7 +259,11 @@ caducidad de 24 h.
   versionado con `MANIFIESTO.json` de huellas SHA-256; no se usa `pip` ni
   `uv` en tiempo de ejecución. El lanzador fija por defecto el estado de la
   instalación, pero `COOPERACION_ESTADO` del host tiene prioridad. La reversión
-  usa un historial lineal de versiones activadas y no toca el estado.
+  usa un historial lineal de versiones activadas y no toca el estado. La
+  compatibilidad de esquema es explícita: el esquema v2 solo lo admiten
+  paquetes ≥0.2.0 (`VERSION_ESQUEMA`/`esquema` en el manifiesto); las
+  reversiones o actualizaciones a un esquema máximo menor se rechazan antes de
+  mutar nada.
 
 ## Seguridad y privacidad
 

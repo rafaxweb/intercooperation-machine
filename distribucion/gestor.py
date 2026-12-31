@@ -6,8 +6,9 @@ versionado en ``<destino>/versiones/<version>``, mantiene un enlace ``actual``
 y un lanzador ``bin/cooperacion-mcp``. El estado (``tablon.db`` y
 ``padron.json``) vive fuera de las versiones y nunca se toca al actualizar,
 fallar una actualización o revertir. Un fallo de actualización deja intacta la
-versión actual; ``revertir`` recupera la anterior sin reactivar contenido
-vencido, porque el arranque del servicio purga la caducidad.
+versión actual; ``revertir`` solo acepta versiones cuyo esquema máximo
+soportado cubra el esquema ya activo (el esquema v2 exige ≥0.2.0), y el
+arranque del servicio purga la caducidad.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -80,6 +82,97 @@ def _version_interfaz_en(directorio: Path) -> str:
     return version
 
 
+def _esquema_en(directorio: Path) -> int:
+    """Importa el paquete y devuelve su esquema máximo soportado.
+
+    Los paquetes anteriores a la declaración del esquema (0.1.0) no exponen
+    ``VERSION_ESQUEMA`` y se consideran esquema 1.
+    """
+    entorno = os.environ.copy()
+    entorno["PYTHONPATH"] = str(directorio.resolve())
+    entorno["PYTHONDONTWRITEBYTECODE"] = "1"
+    resultado = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import cooperacion.contrato as c; "
+            "print(getattr(c, 'VERSION_ESQUEMA', 1))",
+        ],
+        cwd=str(directorio.resolve()),
+        env=entorno,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    if resultado.returncode != 0:
+        detalle = (resultado.stderr or "").strip().splitlines()
+        raise GestorError(
+            "no se pudo importar el paquete: "
+            + (detalle[-1] if detalle else "error desconocido")
+        )
+    texto = resultado.stdout.strip()
+    try:
+        esquema = int(texto)
+    except ValueError:
+        raise GestorError(f"VERSION_ESQUEMA no válida: {texto!r}") from None
+    if esquema < 1:
+        raise GestorError(f"VERSION_ESQUEMA no válida: {texto!r}")
+    return esquema
+
+
+def _esquema_manifiesto(manifiesto: dict) -> int:
+    esquema = manifiesto.get("esquema", 1)
+    if isinstance(esquema, bool) or not isinstance(esquema, int) or esquema < 1:
+        raise GestorError(f"esquema del paquete no válido: {esquema!r}")
+    return esquema
+
+
+def _esquema_instalado(destino: Path, version: str) -> int:
+    version_dir = destino / "versiones" / version
+    ruta = version_dir / NOMBRE_MANIFIESTO
+    if ruta.is_file():
+        return _esquema_manifiesto(_leer_json(ruta))
+    return _esquema_en(version_dir)
+
+
+def _esquema_estado(estado: str | os.PathLike | None) -> int:
+    """Lee ``PRAGMA user_version`` del tablon.db del estado, si existe."""
+    if not estado:
+        return 0
+    ruta = Path(estado).expanduser() / "tablon.db"
+    if not ruta.is_file():
+        return 0
+    try:
+        con = sqlite3.connect(str(ruta), timeout=1.0)
+        try:
+            fila = con.execute("PRAGMA user_version").fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return 0
+    if fila is None or not isinstance(fila[0], int):
+        return 0
+    return int(fila[0])
+
+
+def _comprobar_esquema(
+    *,
+    destino_version: str,
+    esquema_destino: int,
+    esquema_actual: int,
+    esquema_bd: int,
+) -> None:
+    maximo = max(int(esquema_actual), int(esquema_bd))
+    if int(esquema_destino) >= maximo:
+        return
+    raise GestorError(
+        f"esquema incompatible: la versión {destino_version} soporta como "
+        f"máximo el esquema {esquema_destino}, pero la instalación usa el "
+        f"esquema {maximo}; se requiere una versión con esquema >= {maximo}"
+    )
+
+
 def _mayor(version: str) -> str:
     coincide = _RE_SEMVER.match(version or "")
     if not coincide:
@@ -140,6 +233,7 @@ def empaquetar(origen: str | os.PathLike, salida: str | os.PathLike) -> dict:
             if origen_fichero.is_file():
                 shutil.copy2(origen_fichero, salida / nombre)
         version_interfaz = _version_interfaz_en(salida)
+        esquema = _esquema_en(salida)
         ficheros: dict[str, str] = {}
         for ruta in sorted(salida.rglob("*")):
             if not ruta.is_file() or ruta.name == NOMBRE_MANIFIESTO:
@@ -150,6 +244,7 @@ def empaquetar(origen: str | os.PathLike, salida: str | os.PathLike) -> dict:
             "nombre": "cooperacion-mcp",
             "version": version,
             "version_interfaz": version_interfaz,
+            "esquema": esquema,
             "ficheros": ficheros,
             "creado": time.time(),
         }
@@ -177,6 +272,7 @@ def verificar_bundle(bundle: str | os.PathLike) -> dict:
         raise GestorError("versión del paquete no válida")
     if not isinstance(version_interfaz, str) or not _RE_SEMVER.match(version_interfaz):
         raise GestorError("versión de interfaz del paquete no válida")
+    manifiesto["esquema"] = _esquema_manifiesto(manifiesto)
     if not isinstance(ficheros, dict) or not ficheros:
         raise GestorError("manifiesto sin ficheros")
     for relativa, huella in ficheros.items():
@@ -262,6 +358,18 @@ def instalar(
     manifiesto = verificar_bundle(bundle)
     version = manifiesto["version"]
     version_interfaz = manifiesto["version_interfaz"]
+    esquema = manifiesto["esquema"]
+    estado_path = (
+        Path(estado).expanduser().resolve()
+        if estado is not None
+        else (destino / "estado").resolve()
+    )
+    _comprobar_esquema(
+        destino_version=version,
+        esquema_destino=esquema,
+        esquema_actual=0,
+        esquema_bd=_esquema_estado(estado_path),
+    )
     version_dir = destino / "versiones" / version
     try:
         destino.mkdir(parents=True, exist_ok=True)
@@ -272,11 +380,11 @@ def instalar(
             raise GestorError(
                 "la interfaz importada no coincide con el manifiesto"
             )
-        estado_path = (
-            Path(estado).expanduser().resolve()
-            if estado is not None
-            else (destino / "estado").resolve()
-        )
+        esquema_importado = _esquema_en(version_dir)
+        if esquema_importado != esquema:
+            raise GestorError(
+                "el esquema importado no coincide con el manifiesto"
+            )
         estado_path.mkdir(parents=True, exist_ok=True)
         _cambiar_actual(destino, version)
         lanzador = _escribir_lanzador(destino, estado_path)
@@ -284,6 +392,7 @@ def instalar(
             "nombre": "cooperacion-mcp",
             "version_actual": version,
             "version_interfaz": version_interfaz,
+            "esquema": esquema,
             "historial": [version],
             "estado": str(estado_path),
             "instalado": time.time(),
@@ -293,6 +402,7 @@ def instalar(
             "ok": True,
             "version_actual": version,
             "version_interfaz": version_interfaz,
+            "esquema": esquema,
             "destino": str(destino),
             "actual": str((destino / "actual").resolve()),
             "lanzador": str(lanzador),
@@ -316,11 +426,18 @@ def actualizar(destino: str | os.PathLike, bundle: str | os.PathLike) -> dict:
     manifiesto = verificar_bundle(bundle)
     nueva_version = manifiesto["version"]
     nueva_interfaz = manifiesto["version_interfaz"]
+    nueva_esquema = manifiesto["esquema"]
     if _mayor(nueva_interfaz) != _mayor(instalacion["version_interfaz"]):
         raise GestorError(
             "versión de interfaz incompatible: "
             f"{instalacion['version_interfaz']} -> {nueva_interfaz}"
         )
+    _comprobar_esquema(
+        destino_version=nueva_version,
+        esquema_destino=nueva_esquema,
+        esquema_actual=_esquema_instalado(destino, version_actual),
+        esquema_bd=_esquema_estado(instalacion.get("estado")),
+    )
     version_dir = destino / "versiones" / nueva_version
     reutilizar = version_dir.exists()
     if reutilizar:
@@ -331,7 +448,9 @@ def actualizar(destino: str | os.PathLike, bundle: str | os.PathLike) -> dict:
         if (
             existente["version"] != nueva_version
             or existente["version_interfaz"] != nueva_interfaz
+            or existente["esquema"] != nueva_esquema
             or interfaz_existente != nueva_interfaz
+            or _esquema_en(version_dir) != nueva_esquema
             or existente["ficheros"] != manifiesto["ficheros"]
         ):
             raise GestorError(
@@ -349,6 +468,10 @@ def actualizar(destino: str | os.PathLike, bundle: str | os.PathLike) -> dict:
                 raise GestorError(
                     "la interfaz importada no coincide con el manifiesto"
                 )
+            if _esquema_en(staging) != nueva_esquema:
+                raise GestorError(
+                    "el esquema importado no coincide con el manifiesto"
+                )
             os.replace(staging, version_dir)
             instalado = version_dir
         _cambiar_actual(destino, nueva_version)
@@ -359,6 +482,7 @@ def actualizar(destino: str | os.PathLike, bundle: str | os.PathLike) -> dict:
             {
                 "version_actual": nueva_version,
                 "version_interfaz": nueva_interfaz,
+                "esquema": nueva_esquema,
                 "historial": historia,
             }
         )
@@ -372,6 +496,7 @@ def actualizar(destino: str | os.PathLike, bundle: str | os.PathLike) -> dict:
             "version_anterior": version_actual,
             "version_actual": nueva_version,
             "version_interfaz": nueva_interfaz,
+            "esquema": nueva_esquema,
             "historial": historia,
             "estado": instalacion.get("estado"),
         }
@@ -408,14 +533,25 @@ def revertir(
     objetivo_dir = destino / "versiones" / objetivo
     manifiesto = verificar_bundle(objetivo_dir)
     interfaz = _version_interfaz_en(objetivo_dir)
-    if interfaz != manifiesto["version_interfaz"]:
+    esquema = _esquema_en(objetivo_dir)
+    if (
+        interfaz != manifiesto["version_interfaz"]
+        or esquema != manifiesto["esquema"]
+    ):
         raise GestorError("la versión a la que se revierte no es coherente")
+    _comprobar_esquema(
+        destino_version=objetivo,
+        esquema_destino=esquema,
+        esquema_actual=_esquema_instalado(destino, version_actual),
+        esquema_bd=_esquema_estado(instalacion.get("estado")),
+    )
     _cambiar_actual(destino, objetivo)
     nueva_instalacion = dict(instalacion)
     nueva_instalacion.update(
         {
             "version_actual": objetivo,
             "version_interfaz": interfaz,
+            "esquema": esquema,
             "historial": nueva_historia,
         }
     )
@@ -436,6 +572,7 @@ def revertir(
         "version_anterior": version_actual,
         "version_actual": objetivo,
         "version_interfaz": interfaz,
+        "esquema": esquema,
         "historial": nueva_historia,
         "estado": instalacion.get("estado"),
     }
@@ -454,6 +591,8 @@ def comprobar(
     version_importada_interfaz = _version_interfaz_en(actual_dir)
     if version_importada_interfaz != manifiesto["version_interfaz"]:
         raise GestorError("la interfaz instalada no coincide con su manifiesto")
+    if _esquema_en(actual_dir) != manifiesto["esquema"]:
+        raise GestorError("el esquema instalado no coincide con su manifiesto")
     if instalacion["version_actual"] != manifiesto["version"]:
         raise GestorError("el enlace actual no coincide con instalacion.json")
     compatible = True
@@ -466,6 +605,8 @@ def comprobar(
         "compatible": bool(compatible),
         "version_actual": manifiesto["version"],
         "version_interfaz": version_importada_interfaz,
+        "version_esquema": manifiesto["esquema"],
+        "esquema": manifiesto["esquema"],
         "requiere": requiere,
         "actual": str(actual_dir),
         "estado": instalacion.get("estado"),

@@ -10,3 +10,4 @@ cooperacion-mcp = "cooperacion.mcp:main"
 
 [tool.cooperacion-mcp]
 interfaz = "1.0.0"
+esquema = 2
