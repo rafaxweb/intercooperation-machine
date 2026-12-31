@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from cooperacion.contrato import AccesoDenegado, NoDisponible
-from cooperacion.identidad import Padron
+from cooperacion.contrato import AccesoDenegado, Configuracion, NoDisponible
+from cooperacion.identidad import Identidad, Padron
 from cooperacion.servidor import ServicioCooperacion
 from tests.apoyo import (
     Reloj,
@@ -175,3 +175,80 @@ def test_servicio_desde_entorno_ignora_identidad_no_autorizada(tmp_path):
     # Padron no caduca en memoria: si se concede después, el servicio lo ve.
     Padron(estado / "padron.json").escribir({"c1": ["ana", "beto"]})
     assert servicio.preparar()["perfil"] == "beto"
+
+
+def test_comunidad_canonica_de_wiki_acepta_rutas_y_remotos(tmp_path):
+    estado = tmp_path / "estado"
+    reloj = Reloj()
+    comunidades = [
+        "/home/forja/wiki-comun.git",
+        "github.com/rafaxweb/wiki-comun",
+        "C:/Users/forja/wiki-comun.git",
+        "comun-wiki",
+    ]
+    for indice, comunidad in enumerate(comunidades):
+        perfil = f"ana{indice}"
+        escribir_padron(estado, {comunidad: [perfil]})
+        servicio = montar(estado, perfil, comunidad, reloj, preparar=False)
+        assert servicio.identidad.valida
+        datos = servicio.preparar()
+        assert datos["comunidad"] == comunidad
+        assert datos["perfil"] == perfil
+        publicada = servicio.publicar_necesidad("t", "c")
+        assert publicada["autor"] == perfil
+
+    # La longitud máxima documentada (256) entra; 257 se rechaza.
+    limite = "a" * 256
+    assert Identidad("ana", limite, estado, Configuracion()).valida
+    assert not Identidad("ana", "a" * 257, estado, Configuracion()).valida
+
+
+def test_comunidad_invalida_y_perfil_con_ruta_siguen_denegados(tmp_path):
+    estado = tmp_path / "estado"
+    reloj = Reloj()
+    invalidas = [
+        "",
+        " ",
+        "con espacio",
+        "con\tsalto",
+        "con\nlinea",
+        "con\x00nulo",
+        "con\x7fcontrol",
+        "a" * 257,
+    ]
+    for comunidad in invalidas:
+        identidad = Identidad("ana", comunidad, estado, Configuracion())
+        assert not identidad.valida, repr(comunidad)
+        servicio = ServicioCooperacion("ana", comunidad, estado, reloj=reloj)
+        with pytest.raises(AccesoDenegado):
+            servicio.consultar_novedades()
+        assert not (estado / "tablon.db").exists()
+
+    # El perfil conserva su patrón estricto: una ruta no es un perfil válido.
+    comunidad = "/home/forja/wiki-comun.git"
+    escribir_padron(estado, {comunidad: ["/home/forja/ana", "ana" * 33]})
+    for perfil in ("/home/forja/ana", "ana" * 33, "ana/beto"):
+        assert not Identidad(perfil, comunidad, estado, Configuracion()).valida
+        servicio = ServicioCooperacion(perfil, comunidad, estado, reloj=reloj)
+        with pytest.raises(AccesoDenegado):
+            servicio.preparar()
+    assert not (estado / "tablon.db").exists()
+
+
+def test_comunidades_con_ruta_se_comparan_exactas_y_estan_aisladas(tmp_path):
+    estado = tmp_path / "estado"
+    reloj = Reloj()
+    wiki = "/home/forja/wiki-comun.git"
+    otra = "/home/forja/Wiki-comun.git"
+    comunidades = {wiki: ["ana"], otra: ["carla"]}
+    ana = montar(estado, "ana", wiki, reloj, comunidades=comunidades)
+    carla = montar(estado, "carla", otra, reloj)
+
+    publicada = ana.publicar_necesidad("ruta", "detalle")
+    # Mayúsculas distintas son otra comunidad: no puede leer ni responder.
+    with pytest.raises(NoDisponible):
+        carla.consultar_necesidad(publicada["id"])
+    with pytest.raises(NoDisponible):
+        carla.responder_necesidad(publicada["id"], "intrusión")
+    assert carla.listar_necesidades() == {"necesidades": []}
+    assert ana.consultar_necesidad(publicada["id"])["necesidad"]["autor"] == "ana"

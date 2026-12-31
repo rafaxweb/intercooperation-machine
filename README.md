@@ -100,8 +100,8 @@ Operaciones: `publicar_necesidad`, `editar_necesidad`, `retirar_necesidad`,
 
 | Variable | Defecto | Uso |
 |---|---:|---|
-| `COOPERACION_PERFIL` | — (obligatoria) | Perfil autenticado fijado por el host. |
-| `COOPERACION_COMUNIDAD` | — (obligatoria) | Comunidad vigente fijada por el host. |
+| `COOPERACION_PERFIL` | — (obligatoria) | Perfil autenticado fijado por el host: nombre simple (`[A-Za-z0-9._:-]`, máx. 64). |
+| `COOPERACION_COMUNIDAD` | — (obligatoria) | Comunidad vigente fijada por el host: identidad canónica de la wiki con `/`, `:`, `.`, `_`, `-` (máx. 256; sin espacios ni control; comparación exacta). |
 | `COOPERACION_ESTADO` | `~/.local/state/aprendedor-cooperacion` | Directorio con `tablon.db` y `padron.json`. |
 | `COOPERACION_CADUCIDAD_HORAS` | `24` | Horas fijas desde la creación de cada solicitud (admite decimal). |
 | `COOPERACION_MAX_ADJUNTO_BYTES` | `262144` | Bytes máximos por adjunto decodificado. |

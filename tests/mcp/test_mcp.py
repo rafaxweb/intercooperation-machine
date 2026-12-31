@@ -594,3 +594,55 @@ def test_a04n_boletin_sobrevive_al_vencimiento_configurado(tmp_path):
         assert ana.hay_linea_extra() is None
     finally:
         ana.cerrar()
+
+
+def test_mcp_comunidad_con_ruta_funciona_y_aisla_de_otra_comunidad(tmp_path):
+    estado = tmp_path / "estado"
+    estado.mkdir()
+    from tests.apoyo import escribir_padron
+
+    wiki = "/home/forja/wiki-comun.git"
+    remoto = "github.com/rafaxweb/wiki-comun"
+    escribir_padron(estado, {wiki: ["ana"], remoto: ["carla"]})
+    ana = ClienteMCP(estado, "ana", wiki)
+    carla = ClienteMCP(estado, "carla", remoto)
+    try:
+        for cliente in (ana, carla):
+            cliente.initialize()
+        publicada, error = ana.llamar(
+            "publicar_necesidad", {"titulo": "ruta", "cuerpo": "desde wiki local"}
+        )
+        assert not error, publicada
+        assert publicada["autor"] == "ana"
+        necesidad_id = publicada["id"]
+
+        # La comunidad con ruta opera con normalidad y su vecina queda aislada.
+        consulta, error = ana.llamar(
+            "consultar_necesidad", {"necesidad_id": necesidad_id}
+        )
+        assert not error and consulta["necesidad"]["autor"] == "ana"
+        anotada, error = carla.llamar(
+            "consultar_necesidad", {"necesidad_id": necesidad_id}
+        )
+        assert error and anotada["codigo"] == "NO_DISPONIBLE"
+        lista, error = carla.llamar("listar_necesidades")
+        assert not error and lista == {"necesidades": []}
+    finally:
+        for cliente in (ana, carla):
+            cliente.cerrar()
+
+
+def test_mcp_comunidad_invalida_deniega(tmp_path):
+    estado = tmp_path / "estado"
+    estado.mkdir()
+    from tests.apoyo import escribir_padron
+
+    for comunidad in ("/home/forja/con espacio", "a" * 257, "/home/forja/x\n"):
+        escribir_padron(estado, {comunidad: ["ana"]})
+        cliente = ClienteMCP(estado, "ana", comunidad)
+        try:
+            cliente.initialize()
+            datos, error = cliente.llamar("consultar_novedades")
+            assert error and datos["codigo"] == "ACCESO_DENEGADO"
+        finally:
+            cliente.cerrar()

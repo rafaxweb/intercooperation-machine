@@ -24,7 +24,18 @@ from .contrato import (
     NOMBRE_PADRON,
 )
 
+# El perfil conserva el patrón estricto de nombre simple.
 _RE_NOMBRE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+
+# La comunidad es la identidad canónica legible del remoto de la wiki: ruta
+# local (``/home/forja/wiki-comun.git``), remoto (``github.com/org/repo``) o
+# ruta con unidad (``C:/...``). Se aceptan ``/``, ``:``, ``.``, ``_`` y ``-``
+# además de alfanuméricos, con inicio alfanumérico o ``/`` y hasta 256
+# caracteres. Se rechazan vacío, espacios, caracteres de control y longitudes
+# mayores. No se normaliza: mayúsculas y barras cuentan para la comparación
+# exacta como clave de espacio.
+_MAX_COMUNIDAD = 256
+_RE_COMUNIDAD = re.compile(r"[A-Za-z0-9/][A-Za-z0-9._:/-]{0,255}")
 
 
 @dataclass(frozen=True)
@@ -41,8 +52,9 @@ class Identidad:
         return bool(
             isinstance(self.perfil, str)
             and isinstance(self.comunidad, str)
-            and _RE_NOMBRE.match(self.perfil)
-            and _RE_NOMBRE.match(self.comunidad)
+            and _RE_NOMBRE.fullmatch(self.perfil)
+            and len(self.comunidad) <= _MAX_COMUNIDAD
+            and _RE_COMUNIDAD.fullmatch(self.comunidad)
         )
 
 

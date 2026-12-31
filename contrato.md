@@ -62,6 +62,14 @@ Reglas:
 2. No se acepta `autor` ni `comunidad` en los argumentos de herramienta: los
    esquemas usan `additionalProperties: false` y el servicio los rechaza con
    `ENTRADA_INVALIDA`. Tampoco existe operación para declarar pertenencia.
+   `COOPERACION_PERFIL` debe ser un nombre simple (`[A-Za-z0-9]` y luego
+   `[A-Za-z0-9._:-]`, máximo 64 caracteres). `COOPERACION_COMUNIDAD` es la
+   identidad canónica legible del remoto de la wiki, por ejemplo
+   `/home/forja/wiki-comun.git`, `github.com/org/repo` o `C:/ruta/wiki`;
+   admite `/`, `:`, `.`, `_` y `-`, debe empezar por alfanumérico o `/` y
+   tener como máximo 256 caracteres. Se rechazan vacío, espacios, caracteres
+   de control y longitudes mayores. La comunidad se compara de forma exacta
+   como clave de espacio: no se normalizan mayúsculas ni rutas.
 3. Perfil o comunidad ausente, inválida, fuera del padrón, padrón ilegible o
    directorio de estado sin padrón → `ACCESO_DENEGADO`, mensaje genérico
    `acceso denegado`, sin datos y sin abrir/tocar `tablon.db`.
