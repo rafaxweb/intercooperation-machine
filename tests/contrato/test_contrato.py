@@ -54,7 +54,7 @@ OPERACIONES = {
 def test_constantes_y_pyproject():
     assert VERSION_INTERFAZ == "1.0.0"
     assert NOMBRE_SERVIDOR == "cooperacion"
-    assert contrato.VERSION_APLICACION == "0.1.0"
+    assert contrato.VERSION_APLICACION == "0.2.0"
     assert "2025-11-25" in VERSIONES_PROTOCOLO
     datos = tomllib.loads((RAIZ / "pyproject.toml").read_text(encoding="utf-8"))
     assert datos["project"]["name"] == "cooperacion-mcp"

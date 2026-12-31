@@ -1,6 +1,6 @@
 [project]
 name = "cooperacion-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP de cooperación entre Aprendedores: tablón temporal, boletines y adjuntos inertes"
 requires-python = ">=3.11"
 dependencies = []

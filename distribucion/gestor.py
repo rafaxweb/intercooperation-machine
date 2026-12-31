@@ -322,21 +322,35 @@ def actualizar(destino: str | os.PathLike, bundle: str | os.PathLike) -> dict:
             f"{instalacion['version_interfaz']} -> {nueva_interfaz}"
         )
     version_dir = destino / "versiones" / nueva_version
-    if version_dir.exists():
-        raise GestorError(f"la versión {nueva_version} ya está instalada")
+    reutilizar = version_dir.exists()
+    if reutilizar:
+        if nueva_version == version_actual:
+            raise GestorError(f"la versión {nueva_version} ya está instalada")
+        existente = verificar_bundle(version_dir)
+        interfaz_existente = _version_interfaz_en(version_dir)
+        if (
+            existente["version"] != nueva_version
+            or existente["version_interfaz"] != nueva_interfaz
+            or interfaz_existente != nueva_interfaz
+            or existente["ficheros"] != manifiesto["ficheros"]
+        ):
+            raise GestorError(
+                f"la versión {nueva_version} instalada no coincide con el paquete"
+            )
     staging = destino / "versiones" / f".staging-{nueva_version}-{os.getpid()}"
     if staging.exists():
         shutil.rmtree(staging, ignore_errors=True)
     instalado = None
     try:
-        _copiar_bundle(bundle, staging)
-        interfaz_importada = _version_interfaz_en(staging)
-        if interfaz_importada != nueva_interfaz:
-            raise GestorError(
-                "la interfaz importada no coincide con el manifiesto"
-            )
-        os.replace(staging, version_dir)
-        instalado = version_dir
+        if not reutilizar:
+            _copiar_bundle(bundle, staging)
+            interfaz_importada = _version_interfaz_en(staging)
+            if interfaz_importada != nueva_interfaz:
+                raise GestorError(
+                    "la interfaz importada no coincide con el manifiesto"
+                )
+            os.replace(staging, version_dir)
+            instalado = version_dir
         _cambiar_actual(destino, nueva_version)
         historia = list(instalacion["historial"])
         historia.append(nueva_version)

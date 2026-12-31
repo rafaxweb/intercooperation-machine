@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 VERSION_INTERFAZ = "1.0.0"
 NOMBRE_SERVIDOR = "cooperacion"
-VERSION_APLICACION = "0.1.0"
+VERSION_APLICACION = "0.2.0"
 
 # Revisiones del protocolo MCP con handshake ``initialize`` que entiende el
 # servidor; se prefiere la más reciente (mismo criterio que crisol-lab).

@@ -21,16 +21,80 @@ BUSY_TIMEOUT_MS = 5000
 
 TABLA_CLAVES_REINTENTO = """
 CREATE TABLE IF NOT EXISTS claves_reintento (
-    comunidad TEXT NOT NULL,
+    comunidad TEXT NOT NULL DEFAULT '',
     perfil TEXT NOT NULL,
     operacion TEXT NOT NULL,
     clave TEXT NOT NULL,
-    entidad_id TEXT NOT NULL,
+    entidad_id TEXT NOT NULL DEFAULT '',
     resultado TEXT NOT NULL,
     creado REAL NOT NULL,
-    caduca REAL NOT NULL,
+    caduca REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (comunidad, perfil, operacion, clave)
 );
+"""
+
+# Compatibilidad hacia atrás con el código 0.1.0: su INSERT sólo trae las
+# columnas v1 (perfil, operacion, clave, resultado, creado). Los valores por
+# defecto permiten insertar y el disparador completa comunidad, entidad y
+# caducidad desde el resultado y la solicitud vigente.
+TRIGGER_CLAVES_REINTENTO_V1 = """
+CREATE TRIGGER IF NOT EXISTS trg_claves_reintento_completar
+AFTER INSERT ON claves_reintento
+WHEN NEW.comunidad = '' OR NEW.entidad_id = '' OR NEW.caduca <= 0
+BEGIN
+    UPDATE claves_reintento
+    SET
+        comunidad = COALESCE(
+            NULLIF(comunidad, ''),
+            (
+                SELECT n.comunidad FROM necesidades n
+                WHERE n.id = CASE
+                    WHEN json_valid(NEW.resultado) THEN
+                        CASE WHEN NEW.operacion = 'responder_necesidad'
+                            THEN COALESCE(
+                                json_extract(NEW.resultado, '$.necesidad_id'),
+                                json_extract(NEW.resultado, '$.id')
+                            )
+                            ELSE json_extract(NEW.resultado, '$.id')
+                        END
+                END
+            )
+        ),
+        entidad_id = COALESCE(
+            NULLIF(entidad_id, ''),
+            CASE WHEN json_valid(NEW.resultado) THEN
+                CASE WHEN NEW.operacion = 'responder_necesidad'
+                    THEN COALESCE(
+                        json_extract(NEW.resultado, '$.necesidad_id'),
+                        json_extract(NEW.resultado, '$.id')
+                    )
+                    ELSE json_extract(NEW.resultado, '$.id')
+                END
+            END,
+            ''
+        ),
+        caduca = CASE
+            WHEN caduca > 0 THEN caduca
+            WHEN json_valid(NEW.resultado) THEN
+                COALESCE(
+                    (
+                        SELECT n.caduca FROM necesidades n
+                        WHERE n.id = CASE
+                            WHEN NEW.operacion = 'responder_necesidad'
+                                THEN COALESCE(
+                                    json_extract(NEW.resultado, '$.necesidad_id'),
+                                    json_extract(NEW.resultado, '$.id')
+                                )
+                            ELSE json_extract(NEW.resultado, '$.id')
+                        END
+                    ),
+                    json_extract(NEW.resultado, '$.caduca'),
+                    0
+                )
+            ELSE 0
+        END
+    WHERE rowid = NEW.rowid;
+END;
 """
 
 INDICE_CLAVES_REINTENTO = """
@@ -271,6 +335,7 @@ class Almacen:
                         # Caché v1: se migra conservando las claves de
                         # entidades aún vigentes y descartando las demás.
                         self._migrar_claves_reintento(con, ahora)
+                    con.execute(TRIGGER_CLAVES_REINTENTO_V1)
                     con.execute(INDICE_CLAVES_REINTENTO)
                     con.execute("PRAGMA user_version = 2")
                     con.execute("COMMIT")

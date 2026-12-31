@@ -140,9 +140,9 @@ Aprendedor ni perfil vivo**. Estructura instalada:
 ### Instalar en limpio
 
 ```sh
-python3 distribucion/gestor.py empaquetar --origen . --salida /tmp/cooperacion-0.1.0
+python3 distribucion/gestor.py empaquetar --origen . --salida /tmp/cooperacion-0.2.0
 python3 distribucion/gestor.py instalar \
-  --bundle /tmp/cooperacion-0.1.0 \
+  --bundle /tmp/cooperacion-0.2.0 \
   --destino /opt/cooperacion-mcp \
   --estado /var/lib/aprendedor-cooperacion
 python3 distribucion/gestor.py comprobar --destino /opt/cooperacion-mcp --requiere 1.0.0
@@ -172,7 +172,9 @@ python3 distribucion/gestor.py comprobar --destino /opt/cooperacion-mcp --requie
 - La actualización valida huellas, importa en un directorio de staging,
   comprueba que el número mayor de `VERSION_INTERFAZ` coincide con el
   instalado y solo entonces cambia `actual` de forma atómica. El historial de
-  versiones activadas queda en `instalacion.json`.
+  versiones activadas queda en `instalacion.json`; si la versión ya estaba
+  instalada pero inactiva (tras revertir), se verifica y reactiva sin
+  recopiarla.
 - `comprobar` verifica el enlace `actual`, las huellas del manifiesto y la
   interfaz importada. Con `--requiere` devuelve código 1 si el número mayor no
   es compatible.
@@ -193,9 +195,14 @@ python3 distribucion/gestor.py comprobar --destino /opt/cooperacion-mcp
 `revertir` cambia `actual` a la versión anterior del historial (o a `--a
 <version>` si está instalada) y conserva el estado. El lanzador apunta al
 enlace `actual`, no a una versión fija, así que tras actualizar o revertir
-arranca la versión activa. Al arrancar, el servicio ejecuta la limpieza
-determinista: el contenido vencido se purga y no se reactiva al revertir; los
-boletines vigentes se conservan porque no tienen caducidad de 24 h.
+arranca la versión activa. El esquema v2 acepta escrituras del código 0.1.0
+(columnas con valor por defecto y disparador que resuelve comunidad, entidad
+y caducidad), y la migración v1→v2 conserva las claves de reintento de
+entidades vigentes, de modo que 0.1.0 puede volver a operar sobre una base ya
+migrada sin `ERROR_INTERNO` ni duplicar envíos. Al arrancar, el servicio
+ejecuta la limpieza determinista: el contenido vencido se purga y no se
+reactiva al revertir; los boletines vigentes se conservan porque no tienen
+caducidad de 24 h.
 
 ## Decisiones tomadas dentro de lo permitido
 
