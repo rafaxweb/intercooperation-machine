@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import sqlite3
 
+import pytest
+
 from cooperacion.almacen import Almacen
+from cooperacion.contrato import ErrorCooperacion
 from tests.apoyo import Reloj, adjunto, contar, filas, montar
 
 ESQUEMA_V1 = """
@@ -391,6 +394,56 @@ def test_migracion_conserva_claves_v1_de_solicitud_retirada_hasta_caducidad(tmp_
     reloj.poner(1000.0 + 24 * 3600)
     ana.listar_necesidades()
     assert contar(estado)["claves_reintento"] == 0
+
+
+def test_migracion_usa_evento_de_caducidad_y_descarta_respuesta_vencida(tmp_path):
+    estado = tmp_path / "estado"
+    _crear_base_v1(estado)
+    con = sqlite3.connect(str(estado / "tablon.db"))
+    try:
+        # La solicitud (sin clave propia) caducó a 1 h: alta a 1000 y evento
+        # real de caducidad a 4600. Su respuesta tenía clave v1 sin ``caduca``
+        # en el resultado; no debe reconstruirse el vencimiento a 1000+24 h.
+        con.execute(
+            "DELETE FROM claves_reintento WHERE clave = 'k-antigua'"
+        )
+        con.execute("DELETE FROM adjuntos")
+        con.execute("DELETE FROM respuestas")
+        con.execute("DELETE FROM necesidades")
+        con.execute(
+            """
+            INSERT INTO eventos
+                (comunidad, tipo, entidad_id, accion, version, creado)
+            VALUES ('c1', 'retirada', ?, 'caducidad', 1, 4600.0)
+            """,
+            ("nec_11111111111111111111111111111111",),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    Almacen(estado / "tablon.db").inicializar(ahora=5000.0)
+
+    con = sqlite3.connect(str(estado / "tablon.db"))
+    try:
+        assert con.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert con.execute(
+            "SELECT COUNT(*) FROM claves_reintento"
+        ).fetchone()[0] == 0
+    finally:
+        con.close()
+
+    reloj = Reloj(5000.0)
+    beto = montar(
+        estado, "beto", "c1", reloj, comunidades={"c1": ["ana", "beto"]}
+    )
+    with pytest.raises(ErrorCooperacion) as error:
+        beto.responder_necesidad(
+            "nec_11111111111111111111111111111111",
+            "Otra respuesta",
+            clave_reintento="k-resp-antigua",
+        )
+    assert error.value.codigo == "NO_DISPONIBLE"
 
 
 def test_normaliza_base_v2_sin_defaults_de_b353dd9(tmp_path):

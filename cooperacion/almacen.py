@@ -367,15 +367,27 @@ class Almacen:
     def _caduca_de_entidad(
         con: sqlite3.Connection, entidad_id: str
     ) -> float | None:
+        """Caducidad real de una entidad cuyas filas ya no existen.
+
+        Si hubo un evento de caducidad manda su instante (pudo deberse a una
+        caducidad configurada distinta de 24 h); solo sin ese evento se
+        reconstruye el vencimiento por defecto de 24 h desde el alta.
+        """
         fila = con.execute(
             """
-            SELECT MIN(creado) AS creado FROM eventos
-            WHERE entidad_id = ? AND tipo = 'necesidad' AND accion = 'alta'
+            SELECT
+                (SELECT MIN(creado) FROM eventos
+                 WHERE entidad_id = ? AND accion = 'caducidad') AS caducidad,
+                (SELECT MIN(creado) FROM eventos
+                 WHERE entidad_id = ? AND tipo = 'necesidad'
+                   AND accion = 'alta') AS alta
             """,
-            (entidad_id,),
+            (entidad_id, entidad_id),
         ).fetchone()
-        if fila is not None and fila["creado"] is not None:
-            return float(fila["creado"]) + CADUCIDAD_POR_DEFECTO_S
+        if fila is not None and fila["caducidad"] is not None:
+            return float(fila["caducidad"])
+        if fila is not None and fila["alta"] is not None:
+            return float(fila["alta"]) + CADUCIDAD_POR_DEFECTO_S
         return None
 
     @classmethod
