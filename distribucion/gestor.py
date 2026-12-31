@@ -14,17 +14,14 @@ arranque del servicio purga la caducidad.
 from __future__ import annotations
 
 import argparse
-import fcntl
 import hashlib
 import json
 import os
 import re
 import shutil
 import sqlite3
-import struct
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -160,83 +157,99 @@ def _resolver_estado(
     return Path(ESTADO_POR_DEFECTO).expanduser().resolve()
 
 
-def _comprobar_bloqueo_estado(ruta: Path) -> None:
-    """Rechaza una base presente si otro proceso mantiene un bloqueo de escritura."""
-    try:
-        descriptor = os.open(ruta, os.O_RDONLY)
-    except OSError as exc:
-        raise GestorError(
-            f"la base de estado {ruta} está presente pero no se puede leer: {exc}"
-        ) from None
-    try:
-        try:
-            consulta = struct.pack(
-                "hhqqi4x", fcntl.F_RDLCK, os.SEEK_SET, 0, 0x7FFFFFFF, 0
-            )
-            respuesta = fcntl.fcntl(descriptor, fcntl.F_GETLK, consulta)
-        except OSError as exc:
-            raise GestorError(
-                f"no se pudo comprobar el bloqueo de la base de estado {ruta}: {exc}"
-            ) from None
-    finally:
-        os.close(descriptor)
-    tamano = struct.calcsize("hhqqi")
-    if len(respuesta) < tamano:
-        raise GestorError(
-            f"no se pudo comprobar el bloqueo de la base de estado {ruta}"
-        )
-    if struct.unpack("hhqqi", respuesta[:tamano])[0] != fcntl.F_UNLCK:
-        raise GestorError(
-            f"la base de estado {ruta} está bloqueada y no se puede determinar "
-            "su esquema; operación rechazada"
-        )
-
-
 def _esquema_estado(estado: str | os.PathLike | None) -> int:
     """Lee ``PRAGMA user_version`` del tablon.db del estado sin mutarlo.
 
     Una base ausente se considera desconocida/virgen (esquema 0). Una base
-    presente pero bloqueada, ilegible o corrupta falla en cerrado con
-    ``GestorError``: no se asume esquema 1 ni se abre en lectura/escritura,
-    de modo que no se ejecuta checkpoint ni se borran ``-wal``/``-shm``.
+    presente se abre en solo lectura real (``mode=ro``) y el esquema se lee
+    dentro de una transacción de lectura: en WAL eso da la instantánea
+    coherente de lo confirmado (incluidos los frames de ``-wal``) sin
+    checkpoint, sin copiar ficheros y sin borrar ``-wal``/``-shm``. Si la
+    lectura devuelve BUSY/LOCKED/IOERR, o la base es ilegible o corrupta,
+    falla en cerrado con ``GestorError``.
     """
     if not estado:
         return 0
     ruta = Path(estado).expanduser() / "tablon.db"
-    if not ruta.is_file():
+    if not ruta.exists():
         return 0
-    _comprobar_bloqueo_estado(ruta)
-    try:
-        with tempfile.TemporaryDirectory(prefix="cooperacion-esquema-") as temporal:
-            copia = Path(temporal) / "tablon.db"
-            for sufijo in ("", "-wal", "-shm"):
-                origen = Path(str(ruta) + sufijo)
-                if not origen.is_file():
-                    continue
-                destino = Path(str(copia) + sufijo)
-                shutil.copyfile(origen, destino)
-                os.chmod(destino, 0o600)
-            try:
-                con = sqlite3.connect(str(copia), timeout=1.0)
-                try:
-                    fila = con.execute("PRAGMA user_version").fetchone()
-                finally:
-                    con.close()
-            except sqlite3.Error as exc:
-                raise GestorError(
-                    f"la base de estado {ruta} es ilegible o está corrupta: {exc}"
-                ) from None
-    except GestorError:
-        raise
-    except OSError as exc:
+    if not ruta.is_file():
         raise GestorError(
-            f"no se pudo leer la base de estado {ruta}: {exc}"
+            f"la base de estado {ruta} está presente pero no se puede leer"
+        )
+    uri = ruta.resolve().as_uri() + "?" + _parametros_uri_lectura(ruta)
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=0.0)
+    except sqlite3.OperationalError as exc:
+        if _es_error_bloqueo(exc):
+            raise GestorError(
+                f"la base de estado {ruta} está bloqueada y no se puede "
+                "determinar su esquema; operación rechazada"
+            ) from None
+        raise GestorError(
+            f"la base de estado {ruta} es ilegible o está corrupta: {exc}"
         ) from None
+    except sqlite3.Error as exc:
+        raise GestorError(
+            f"la base de estado {ruta} es ilegible o está corrupta: {exc}"
+        ) from None
+    try:
+        con.execute("BEGIN")
+        try:
+            fila = con.execute("PRAGMA user_version").fetchone()
+        finally:
+            try:
+                con.rollback()
+            except sqlite3.Error:
+                pass
+    except sqlite3.Error as exc:
+        if _es_error_bloqueo(exc):
+            raise GestorError(
+                f"la base de estado {ruta} está bloqueada y no se puede "
+                "determinar su esquema; operación rechazada"
+            ) from None
+        raise GestorError(
+            f"la base de estado {ruta} es ilegible o está corrupta: {exc}"
+        ) from None
+    finally:
+        con.close()
     if fila is None or not isinstance(fila[0], int) or fila[0] < 0:
         raise GestorError(
             f"no se pudo leer el esquema de la base de estado {ruta}"
         )
     return int(fila[0])
+
+
+def _parametros_uri_lectura(ruta: Path) -> str:
+    """Elige parámetros de solo lectura sin crear auxiliares ni tocar el WAL.
+
+    Con ``-wal`` presente se lee la base viva con ``mode=ro`` (instantánea
+    coherente de lo confirmado, incluidos los frames del WAL). Una base en
+    modo WAL sin ``-wal`` tiene todo lo confirmado en el fichero principal:
+    abrirla con ``mode=ro`` crearía ``-wal``/``-shm`` vacíos, así que se lee
+    con ``immutable=1``, que no crea ni modifica ficheros auxiliares. En
+    cualquier otro modo (journal clásico) ``mode=ro`` respeta los bloqueos
+    y no crea auxiliares.
+    """
+    wal = Path(str(ruta) + "-wal")
+    if wal.exists():
+        return "mode=ro"
+    try:
+        with ruta.open("rb") as fichero:
+            cabecera = fichero.read(100)
+    except OSError as exc:
+        raise GestorError(
+            f"no se pudo leer la base de estado {ruta}: {exc}"
+        ) from None
+    es_wal = len(cabecera) >= 20 and cabecera[18:20] == b"\x02\x02"
+    if es_wal:
+        return "mode=ro&immutable=1"
+    return "mode=ro"
+
+
+def _es_error_bloqueo(exc: sqlite3.Error) -> bool:
+    texto = str(exc).lower()
+    return any(marca in texto for marca in ("locked", "busy", "bloquead"))
 
 
 def _comprobar_esquema(

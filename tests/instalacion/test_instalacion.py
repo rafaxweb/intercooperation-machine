@@ -121,8 +121,15 @@ def _huella_estado(estado: Path) -> dict[str, str]:
     resultado: dict[str, str] = {}
     for ruta in sorted(estado.rglob("*")):
         if ruta.is_file():
+            relativa = ruta.relative_to(estado).as_posix()
+            if ruta.name.endswith("-shm"):
+                # SQLite actualiza las marcas de lectura del wal-index (-shm)
+                # en cualquier lectura de una base WAL; su contenido es
+                # transitorio. Se comprueba su presencia, no sus bytes.
+                resultado[relativa] = "shm-presente"
+                continue
             huella = hashlib.sha256(ruta.read_bytes()).hexdigest()
-            resultado[ruta.relative_to(estado).as_posix()] = huella
+            resultado[relativa] = huella
     return resultado
 
 
@@ -1025,3 +1032,148 @@ def test_revertir_rechazado_con_wal_pendiente_no_toca_el_estado(tmp_path):
     assert _huella_estado(estado) == antes
     assert (estado / "tablon.db-wal").is_file()
     assert (estado / "tablon.db-shm").is_file()
+
+
+def test_instalar_010_rechaza_migracion_pendiente_en_wal_con_exclusivo(tmp_path):
+    """Astra 1: migración 1→2 sin confirmar en WAL con BEGIN EXCLUSIVE.
+
+    El gestor no debe instalar 0.1.0 (esquema 1) mientras hay una migración
+    pendiente: la lectura directa en solo lectura da BUSY/LOCKED y falla en
+    cerrado sin tocar el estado ni dejar una instalación incompatible activa.
+    """
+    estado = tmp_path / "estado"
+    ruta_db = _crear_base_esquema(estado, 1)
+    bundle_010 = _empaquetar_010(tmp_path)
+    destino = tmp_path / "instalacion"
+
+    guion = (
+        "import sqlite3, sys\n"
+        "con = sqlite3.connect(sys.argv[1])\n"
+        "con.execute('PRAGMA journal_mode=WAL')\n"
+        "con.execute('PRAGMA locking_mode=EXCLUSIVE')\n"
+        "con.execute('BEGIN EXCLUSIVE')\n"
+        "con.execute('PRAGMA user_version=2')\n"
+        "con.execute('INSERT INTO t VALUES (1)')\n"
+        "print('READY', flush=True)\n"
+        "sys.stdin.readline()\n"
+        "con.commit()\n"
+        "con.close()\n"
+        "print('COMMITTED', flush=True)\n"
+    )
+    bloqueo = subprocess.Popen(
+        [sys.executable, "-c", guion, str(ruta_db)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert bloqueo.stdout is not None and bloqueo.stdin is not None
+        assert bloqueo.stdout.readline().strip() == "READY"
+        assert (estado / "tablon.db-wal").is_file()
+        antes = _huella_estado(estado)
+
+        proceso, datos = _gestor(
+            "instalar",
+            "--bundle",
+            str(bundle_010),
+            "--destino",
+            str(destino),
+            "--estado",
+            str(estado),
+            check=False,
+        )
+
+        # Rechazo en cerrado y estado intacto (base y WAL sin tocar).
+        assert proceso.returncode == 1
+        assert datos["ok"] is False
+        assert "bloqueada" in datos["error"]
+        assert not (destino / "instalacion.json").exists()
+        assert _huella_estado(estado) == antes
+        assert (estado / "tablon.db-wal").is_file()
+
+        # Al confirmar la migración, el esquema queda en 2 y no hay 0.1.0
+        # instalada que quede activa e incompatible.
+        bloqueo.stdin.write("commit\n")
+        bloqueo.stdin.flush()
+        assert bloqueo.stdout.readline().strip() == "COMMITTED"
+        bloqueo.wait(timeout=10)
+    finally:
+        if bloqueo.poll() is None:
+            bloqueo.kill()
+        bloqueo.wait(timeout=5)
+        for flujo in (bloqueo.stdin, bloqueo.stdout, bloqueo.stderr):
+            if flujo is not None and not flujo.closed:
+                try:
+                    flujo.close()
+                except OSError:
+                    pass
+
+    con = sqlite3.connect(str(ruta_db))
+    try:
+        assert con.execute("PRAGMA user_version").fetchone()[0] == 2
+    finally:
+        con.close()
+    assert not (destino / "instalacion.json").exists()
+    assert not (destino / "actual").exists() and not (destino / "actual").is_symlink()
+
+
+def test_instalar_010_rechaza_esquema_2_tras_checkpoint_durante_comprobacion(
+    tmp_path,
+):
+    """Astra 2: la última conexión se cierra y hace checkpoint durante la
+    comprobación simulada.
+
+    Con la copia secuencial de db/-wal/-shm se podía capturar la cabecera
+    antigua (esquema 1) y perder el WAL ya fusionado. La lectura directa en
+    solo lectura ve el esquema 2 confirmado tras el checkpoint y rechaza.
+    """
+    from distribucion import gestor
+
+    estado = tmp_path / "estado"
+    estado.mkdir()
+    ruta_db = estado / "tablon.db"
+    escritor = sqlite3.connect(str(ruta_db))
+    try:
+        escritor.execute("PRAGMA journal_mode=WAL")
+        escritor.execute("CREATE TABLE t(x)")
+        escritor.execute("PRAGMA user_version=1")
+        escritor.commit()
+        escritor.execute("PRAGMA user_version=2")
+        escritor.commit()
+        assert (estado / "tablon.db-wal").is_file()
+
+        bundle_010 = _empaquetar_010(tmp_path)
+        destino = tmp_path / "instalacion"
+        real_connect = sqlite3.connect
+        cerrado = {"hecho": False}
+
+        def connect_con_checkpoint(*args, **kwargs):
+            # Simula que la última conexión se cierra justo durante la
+            # comprobación: su close ejecuta el checkpoint y retira el WAL.
+            if not cerrado["hecho"]:
+                cerrado["hecho"] = True
+                escritor.close()
+            return real_connect(*args, **kwargs)
+
+        gestor.sqlite3.connect = connect_con_checkpoint
+        try:
+            with pytest.raises(gestor.GestorError) as excinfo:
+                gestor.instalar(
+                    bundle_010,
+                    destino,
+                    estado,
+                )
+        finally:
+            gestor.sqlite3.connect = real_connect
+        assert cerrado["hecho"] is True
+        assert "esquema" in str(excinfo.value)
+        assert "incompatible" in str(excinfo.value)
+        assert not (destino / "instalacion.json").exists()
+        assert not (destino / "actual").exists() and not (destino / "actual").is_symlink()
+    finally:
+        try:
+            escritor.close()
+        except sqlite3.Error:
+            pass
+
