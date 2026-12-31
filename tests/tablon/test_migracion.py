@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 
+from cooperacion.almacen import Almacen
 from tests.apoyo import Reloj, adjunto, contar, filas, montar
 
 ESQUEMA_V1 = """
@@ -154,9 +155,44 @@ def _crear_base_v1(estado) -> None:
         con.execute(
             """
             INSERT INTO claves_reintento (perfil, operacion, clave, resultado, creado)
-            VALUES ('ana', 'publicar_necesidad', 'k-antigua',
-                    '{"id": "nec_11111111111111111111111111111111", "vigente": true}', 1000.0)
+            VALUES ('ana', 'publicar_necesidad', 'k-antigua', ?, 1000.0)
+            """,
+            (
+                json.dumps(
+                    {
+                        "id": "nec_11111111111111111111111111111111",
+                        "autor": "ana",
+                        "titulo": "Necesidad previa",
+                        "cuerpo": "Cuerpo previo",
+                        "creada": 1000.0,
+                        "caduca": 1000.0 + 24 * 3600,
+                        "actualizada": 1000.0,
+                        "version": 1,
+                        "adjuntos": [],
+                        "reintento": False,
+                    }
+                ),
+            ),
+        )
+        con.execute(
             """
+            INSERT INTO claves_reintento (perfil, operacion, clave, resultado, creado)
+            VALUES ('beto', 'responder_necesidad', 'k-resp-antigua', ?, 1100.0)
+            """,
+            (
+                json.dumps(
+                    {
+                        "id": "rsp_22222222222222222222222222222222",
+                        "necesidad_id": "nec_11111111111111111111111111111111",
+                        "autor": "beto",
+                        "cuerpo": "Respuesta previa",
+                        "creada": 1100.0,
+                        "version": 1,
+                        "adjuntos": [],
+                        "reintento": False,
+                    }
+                ),
+            ),
         )
         con.commit()
     finally:
@@ -187,9 +223,10 @@ def test_base_v1_migra_conserva_datos_y_opera(tmp_path):
     finally:
         con.close()
 
-    # La caché de reintentos antigua se descarta; el resto de datos permanece.
+    # La caché de reintentos antigua de entidades vivas se conserva; el resto
+    # de datos permanece.
     conteo = contar(estado)
-    assert conteo["claves_reintento"] == 0
+    assert conteo["claves_reintento"] == 2
     assert conteo["necesidades"] == 1
     assert conteo["respuestas"] == 1
     assert conteo["adjuntos"] == 1
@@ -207,13 +244,28 @@ def test_base_v1_migra_conserva_datos_y_opera(tmp_path):
     assert boletines[0]["novedades"] == ["titular guardado"]
     assert boletines[0]["version"] == 1
 
-    # La clave antigua no devuelve el resultado cacheado: la caché se recreó.
-    nueva = ana.publicar_necesidad(
+    # Repetir en v2 un envío hecho en v1 no duplica ni recrea nada.
+    reintento = ana.publicar_necesidad(
         "Nueva tras migrar", "Cuerpo", adjuntos=[adjunto("a.txt", b"uno")],
         clave_reintento="k-antigua",
     )
-    assert nueva["reintento"] is False
-    assert nueva["id"] != "nec_11111111111111111111111111111111"
+    assert reintento["reintento"] is True
+    assert reintento["vigente"] is True
+    assert reintento["id"] == "nec_11111111111111111111111111111111"
+    assert reintento["cuerpo"] == "Cuerpo previo"
+    assert contar(estado)["necesidades"] == 1
+    assert contar(estado)["adjuntos"] == 1
+
+    # La respuesta v1 también se reintenta sin duplicar.
+    reintento_resp = beto.responder_necesidad(
+        "nec_11111111111111111111111111111111", "Otra respuesta",
+        clave_reintento="k-resp-antigua",
+    )
+    assert reintento_resp["reintento"] is True
+    assert reintento_resp["vigente"] is True
+    assert reintento_resp["id"] == "rsp_22222222222222222222222222222222"
+    assert contar(estado)["respuestas"] == 1
+
     repetida = ana.publicar_necesidad(
         "Otra", "Otro", clave_reintento="k-nueva"
     )
@@ -229,3 +281,36 @@ def test_base_v1_migra_conserva_datos_y_opera(tmp_path):
     assert actualizado["version"] == 2
     assert actualizado["aplicado"] is True
     assert filas(estado, "SELECT COUNT(*) AS n FROM claves_reintento")[0]["n"] >= 1
+
+
+def test_migracion_v1_descarta_claves_de_entidades_vencidas(tmp_path):
+    estado = tmp_path / "estado"
+    _crear_base_v1(estado)
+    con = sqlite3.connect(str(estado / "tablon.db"))
+    try:
+        # La entidad heredada vence justo en el instante de migrar.
+        con.execute(
+            "UPDATE necesidades SET caduca = 1000.0 WHERE id = ?",
+            ("nec_11111111111111111111111111111111",),
+        )
+        con.execute(
+            """
+            INSERT INTO claves_reintento (perfil, operacion, clave, resultado, creado)
+            VALUES ('ana', 'publicar_necesidad', 'k-ausente', ?, 1000.0)
+            """,
+            (json.dumps({"id": "nec_" + "9" * 32}),),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    Almacen(estado / "tablon.db").inicializar(ahora=1000.0)
+
+    con = sqlite3.connect(str(estado / "tablon.db"))
+    try:
+        assert con.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert con.execute(
+            "SELECT COUNT(*) FROM claves_reintento"
+        ).fetchone()[0] == 0
+    finally:
+        con.close()

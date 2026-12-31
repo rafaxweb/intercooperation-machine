@@ -90,7 +90,7 @@ class Tablon:
         return float(self.reloj())
 
     def inicializar(self) -> dict:
-        self.almacen.inicializar()
+        self.almacen.inicializar(ahora=self._ahora())
         with self.almacen.transaccion() as con:
             resultado = caducidad.mantener(con, self._ahora())
         self._inicializado = True

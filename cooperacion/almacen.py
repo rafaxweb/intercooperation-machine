@@ -8,6 +8,7 @@ a través de las operaciones del tablón.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -164,27 +165,121 @@ class Almacen:
                 raise ErrorCooperacion("almacén no disponible")
             time.sleep(0.05)
 
-    def inicializar(self) -> None:
+    @staticmethod
+    def _migrar_claves_reintento(
+        con: sqlite3.Connection, ahora: float
+    ) -> None:
+        """Pasa la caché v1 a v2 conservando solo claves de entidades vivas.
+
+        La fila v1 no guarda comunidad ni caducidad; se resuelven desde la
+        entidad referida por el resultado (la solicitud o, en respuestas, su
+        solicitud). Las claves de entidades retiradas, ausentes o vencidas se
+        descartan.
+        """
+        filas = con.execute(
+            "SELECT perfil, operacion, clave, resultado, creado "
+            "FROM claves_reintento"
+        ).fetchall()
+        nuevas: list[tuple] = []
+        for fila in filas:
+            try:
+                resultado = json.loads(fila["resultado"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(resultado, dict):
+                continue
+            operacion = fila["operacion"]
+            respuesta_id = resultado.get("id") if operacion == "responder_necesidad" else None
+            if operacion == "responder_necesidad":
+                entidad_id = resultado.get("necesidad_id")
+                if not isinstance(entidad_id, str) and isinstance(respuesta_id, str):
+                    respuesta = con.execute(
+                        "SELECT necesidad_id FROM respuestas WHERE id = ?",
+                        (respuesta_id,),
+                    ).fetchone()
+                    if respuesta is not None:
+                        entidad_id = respuesta["necesidad_id"]
+            else:
+                entidad_id = resultado.get("id")
+            if not isinstance(entidad_id, str):
+                continue
+            necesidad = con.execute(
+                "SELECT comunidad, caduca FROM necesidades WHERE id = ?",
+                (entidad_id,),
+            ).fetchone()
+            if necesidad is None:
+                continue
+            caduca = float(necesidad["caduca"])
+            if caduca <= float(ahora):
+                continue
+            if (
+                operacion == "responder_necesidad"
+                and isinstance(respuesta_id, str)
+                and con.execute(
+                    "SELECT 1 FROM respuestas "
+                    "WHERE id = ? AND comunidad = ? AND necesidad_id = ?",
+                    (respuesta_id, necesidad["comunidad"], entidad_id),
+                ).fetchone()
+                is None
+            ):
+                continue
+            nuevas.append(
+                (
+                    necesidad["comunidad"],
+                    fila["perfil"],
+                    operacion,
+                    fila["clave"],
+                    entidad_id,
+                    fila["resultado"],
+                    float(fila["creado"]),
+                    caduca,
+                )
+            )
+        con.execute("DROP TABLE IF EXISTS claves_reintento")
+        con.execute(TABLA_CLAVES_REINTENTO)
+        if nuevas:
+            con.executemany(
+                """
+                INSERT OR IGNORE INTO claves_reintento
+                    (comunidad, perfil, operacion, clave, entidad_id,
+                     resultado, creado, caduca)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                nuevas,
+            )
+
+    def inicializar(self, *, ahora: float | None = None) -> None:
+        if ahora is None:
+            ahora = time.time()
         limite = time.monotonic() + max(5.0, self.busy_timeout_ms / 1000.0)
         while True:
             con = self.conectar()
             try:
                 self._fijar_wal(con, limite)
                 con.executescript(ESQUEMA)
-                columnas = {
-                    fila[1] for fila in con.execute("PRAGMA table_info(claves_reintento)")
-                }
-                if not {"comunidad", "entidad_id", "caduca"}.issubset(columnas):
-                    # Caché de reintentos antigua: se descarta y se recrea con
-                    # clave por comunidad, entidad y caducidad.
-                    con.executescript("DROP TABLE IF EXISTS claves_reintento;\n")
-                # El índice usa columnas de la versión 2; solo se crea cuando
-                # la tabla ya tiene el esquema nuevo.
-                con.executescript(
-                    TABLA_CLAVES_REINTENTO
-                    + INDICE_CLAVES_REINTENTO
-                    + "\nPRAGMA user_version = 2;"
-                )
+                con.execute("BEGIN IMMEDIATE")
+                try:
+                    columnas = {
+                        fila[1]
+                        for fila in con.execute(
+                            "PRAGMA table_info(claves_reintento)"
+                        )
+                    }
+                    if not {"comunidad", "entidad_id", "caduca"}.issubset(
+                        columnas
+                    ):
+                        # Caché v1: se migra conservando las claves de
+                        # entidades aún vigentes y descartando las demás.
+                        self._migrar_claves_reintento(con, ahora)
+                    con.execute(INDICE_CLAVES_REINTENTO)
+                    con.execute("PRAGMA user_version = 2")
+                    con.execute("COMMIT")
+                except BaseException:
+                    try:
+                        con.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    raise
                 return
             except ErrorCooperacion:
                 raise
