@@ -405,7 +405,18 @@ def revertir(
             "historial": nueva_historia,
         }
     )
-    _escribir_json(destino / NOMBRE_INSTALACION, nueva_instalacion)
+    try:
+        _escribir_json(destino / NOMBRE_INSTALACION, nueva_instalacion)
+    except Exception as exc:
+        # Compensación: si el manifiesto no se persiste, el enlace vuelve a la
+        # versión anterior para no dejar enlace y manifiesto divergentes.
+        try:
+            _cambiar_actual(destino, version_actual)
+        except Exception as exc_restauracion:
+            raise GestorError(
+                "no se pudo persistir la reversión ni restaurar la versión activa"
+            ) from exc_restauracion
+        raise GestorError(f"no se pudo persistir la reversión: {exc}") from exc
     return {
         "ok": True,
         "version_anterior": version_actual,

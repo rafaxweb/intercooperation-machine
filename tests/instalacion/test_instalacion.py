@@ -16,6 +16,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 from tests.apoyo import RAIZ, adjunto, contar, escribir_padron
 
 
@@ -300,3 +302,61 @@ def test_c08_instalacion_actualizacion_fallo_reversion_y_recuperacion(tmp_path):
     assert almacen["adjuntos"] == 0
     assert almacen["adjuntos_huerfanos"] == 0
     assert almacen["boletines"] == 1
+
+
+def test_revertir_fallo_al_persistir_no_deja_estado_divergente(tmp_path):
+    from distribucion import gestor
+
+    destino = tmp_path / "instalacion"
+
+    fuente_010 = _copiar_fuente(tmp_path / "fuente-0.1.0", "0.1.0")
+    bundle_010 = tmp_path / "bundle-0.1.0"
+    _gestor(
+        "empaquetar", "--origen", str(fuente_010), "--salida", str(bundle_010)
+    )
+    _gestor(
+        "instalar",
+        "--bundle",
+        str(bundle_010),
+        "--destino",
+        str(destino),
+    )
+
+    fuente_020 = _copiar_fuente(tmp_path / "fuente-0.2.0", "0.2.0")
+    bundle_020 = tmp_path / "bundle-0.2.0"
+    _gestor(
+        "empaquetar", "--origen", str(fuente_020), "--salida", str(bundle_020)
+    )
+    _gestor(
+        "actualizar", "--destino", str(destino), "--bundle", str(bundle_020)
+    )
+
+    enlace_antes = (destino / "actual").resolve()
+    manifiesto_antes = (destino / "instalacion.json").read_text(encoding="utf-8")
+
+    original = gestor._escribir_json
+
+    def _fallo_al_persistir(ruta, datos):
+        if Path(ruta).name == gestor.NOMBRE_INSTALACION:
+            raise OSError("disco lleno")
+        return original(ruta, datos)
+
+    gestor._escribir_json = _fallo_al_persistir
+    try:
+        with pytest.raises(gestor.GestorError):
+            gestor.revertir(destino)
+    finally:
+        gestor._escribir_json = original
+
+    # Enlace y manifiesto siguen apuntando ambos a 0.2.0.
+    assert (destino / "actual").resolve() == enlace_antes
+    assert (destino / "actual").resolve() == (
+        destino / "versiones" / "0.2.0"
+    ).resolve()
+    assert (
+        destino / "instalacion.json"
+    ).read_text(encoding="utf-8") == manifiesto_antes
+    proceso, comprobado = _gestor("comprobar", "--destino", str(destino))
+    assert proceso.returncode == 0
+    assert comprobado["ok"] is True
+    assert comprobado["version_actual"] == "0.2.0"
