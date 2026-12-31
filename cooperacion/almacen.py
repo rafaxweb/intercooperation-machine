@@ -523,6 +523,31 @@ class Almacen:
         columnas = {fila[1] for fila in info}
         if not {"comunidad", "entidad_id", "caduca"}.issubset(columnas):
             cls._migrar_claves_reintento(con, ahora)
+        else:
+            defaults = {fila[1]: fila[4] for fila in info}
+            if any(
+                defaults.get(columna) is None
+                for columna in ("comunidad", "entidad_id", "caduca")
+            ):
+                # Bases v2 creadas antes de añadir defaults (b353dd9): 0.1.0
+                # no podía insertar su fila reducida. Se reconstruye sin
+                # perder filas y queda idempotente.
+                filas = con.execute(
+                    "SELECT comunidad, perfil, operacion, clave, entidad_id, "
+                    "resultado, creado, caduca FROM claves_reintento"
+                ).fetchall()
+                con.execute("DROP TABLE claves_reintento")
+                con.execute(TABLA_CLAVES_REINTENTO)
+                if filas:
+                    con.executemany(
+                        """
+                        INSERT OR IGNORE INTO claves_reintento
+                            (comunidad, perfil, operacion, clave, entidad_id,
+                             resultado, creado, caduca)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [tuple(fila) for fila in filas],
+                    )
         # Normaliza perfiles v1 (escritos por 0.1.0 o bases previas) a la
         # forma visible solo para v2, resolviendo comunidad si faltaba.
         filas = con.execute(

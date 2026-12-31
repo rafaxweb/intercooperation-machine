@@ -315,7 +315,6 @@ def test_migracion_v1_descarta_claves_de_entidades_vencidas(tmp_path):
     finally:
         con.close()
 
-
 def test_migracion_conserva_claves_v1_de_solicitud_retirada_hasta_caducidad(tmp_path):
     estado = tmp_path / "estado"
     _crear_base_v1(estado)
@@ -392,3 +391,98 @@ def test_migracion_conserva_claves_v1_de_solicitud_retirada_hasta_caducidad(tmp_
     reloj.poner(1000.0 + 24 * 3600)
     ana.listar_necesidades()
     assert contar(estado)["claves_reintento"] == 0
+
+
+def test_normaliza_base_v2_sin_defaults_de_b353dd9(tmp_path):
+    estado = tmp_path / "estado"
+    estado.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(estado / "tablon.db"))
+    try:
+        con.executescript(
+            """
+            CREATE TABLE claves_reintento (
+                comunidad TEXT NOT NULL,
+                perfil TEXT NOT NULL,
+                operacion TEXT NOT NULL,
+                clave TEXT NOT NULL,
+                entidad_id TEXT NOT NULL,
+                resultado TEXT NOT NULL,
+                creado REAL NOT NULL,
+                caduca REAL NOT NULL,
+                PRIMARY KEY (comunidad, perfil, operacion, clave)
+            );
+            CREATE INDEX idx_claves_reintento_entidad
+                ON claves_reintento(comunidad, entidad_id);
+            CREATE TABLE eventos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                comunidad TEXT NOT NULL,
+                tipo TEXT NOT NULL,
+                entidad_id TEXT NOT NULL,
+                accion TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                creado REAL NOT NULL
+            );
+            PRAGMA user_version = 2;
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO eventos
+                (comunidad, tipo, entidad_id, accion, version, creado)
+            VALUES ('c2', 'necesidad', 'nec_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                    'alta', 1, 2000.0)
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO claves_reintento
+                (comunidad, perfil, operacion, clave, entidad_id,
+                 resultado, creado, caduca)
+            VALUES ('c1', 'ana', 'publicar_necesidad', 'k-existente',
+                    'nec_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', ?, 2000.0, 2000.0 + 86400)
+            """,
+            (json.dumps({"id": "nec_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                         "caduca": 2000.0 + 86400}),),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    Almacen(estado / "tablon.db").inicializar(ahora=2000.0)
+    Almacen(estado / "tablon.db").inicializar(ahora=2000.0)
+
+    con = sqlite3.connect(str(estado / "tablon.db"))
+    con.row_factory = sqlite3.Row
+    try:
+        assert con.execute("PRAGMA user_version").fetchone()[0] == 2
+        info = {fila[1]: fila[4] for fila in con.execute("PRAGMA table_info(claves_reintento)")}
+        assert info["comunidad"] is not None
+        assert info["entidad_id"] is not None
+        assert info["caduca"] is not None
+        # Fila v2 previa conservada y normalizada para que el lector 0.1.0 no la lea.
+        previa = con.execute(
+            "SELECT comunidad, perfil FROM claves_reintento WHERE clave = 'k-existente'"
+        ).fetchone()
+        assert previa["comunidad"] == "c1"
+        assert "\x1f" in previa["perfil"]
+        # INSERT estilo 0.1.0 (solo columnas v1) funciona y el trigger completa
+        # comunidad/caducidad desde los eventos.
+        con.execute(
+            """
+            INSERT INTO claves_reintento (perfil, operacion, clave, resultado, creado)
+            VALUES ('ana', 'publicar_necesidad', 'k-v1', ?, 2100.0)
+            """,
+            (json.dumps({"id": "nec_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                         "reintento": False}),),
+        )
+        reciente = con.execute(
+            "SELECT comunidad, entidad_id, caduca, perfil FROM claves_reintento "
+            "WHERE clave = 'k-v1'"
+        ).fetchone()
+        assert reciente["comunidad"] == "c2"
+        assert reciente["entidad_id"] == "nec_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        assert reciente["caduca"] == 2000.0 + 86400
+        assert con.execute("SELECT COUNT(*) FROM claves_reintento").fetchone()[0] == 2
+        con.commit()
+    finally:
+        con.close()
