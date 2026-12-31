@@ -427,6 +427,20 @@ def test_c08_actualizacion_y_reversion_reales_010_020_sin_error_interno(tmp_path
             },
         )
         assert not error
+        retirada_v1, error = largo.llamar(
+            "publicar_necesidad",
+            {
+                "titulo": "retirada en 0.1.0",
+                "cuerpo": "cuerpo retirado v1",
+                "clave_reintento": "k-retirada",
+            },
+        )
+        assert not error
+        _, error = largo.llamar(
+            "retirar_necesidad",
+            {"necesidad_id": retirada_v1["id"], "clave_reintento": "kr-retirada"},
+        )
+        assert not error
         _, error = largo.llamar(
             "publicar_boletin", {"novedades": ["boletín vigente v1"]}
         )
@@ -490,6 +504,30 @@ def test_c08_actualizacion_y_reversion_reales_010_020_sin_error_interno(tmp_path
         assert reintento_r["reintento"] is True
         assert reintento_r["id"] == respuesta_v1["id"]
         assert reintento_r["vigente"] is True
+        reintento_retirada, error = actual.llamar(
+            "publicar_necesidad",
+            {
+                "titulo": "retirada en 0.1.0",
+                "cuerpo": "cuerpo retirado v1",
+                "clave_reintento": "k-retirada",
+            },
+        )
+        assert not error
+        assert reintento_retirada["reintento"] is True
+        assert reintento_retirada["id"] == retirada_v1["id"]
+        assert reintento_retirada["vigente"] is False
+        assert reintento_retirada["cuerpo"] == "cuerpo retirado v1"
+        reintento_retirar, error = actual.llamar(
+            "retirar_necesidad",
+            {
+                "necesidad_id": retirada_v1["id"],
+                "clave_reintento": "kr-retirada",
+            },
+        )
+        assert not error
+        assert reintento_retirar["reintento"] is True
+        assert reintento_retirar["retirada"] is True
+        assert reintento_retirar["vigente"] is False
 
         v2, error = actual.llamar(
             "publicar_necesidad",
@@ -520,7 +558,7 @@ def test_c08_actualizacion_y_reversion_reales_010_020_sin_error_interno(tmp_path
             fila[0]
             for fila in con.execute("SELECT clave FROM claves_reintento")
         }
-        assert {"k-v1", "rk-v1", "k-v2"} <= claves
+        assert {"k-v1", "rk-v1", "k-v2", "k-retirada", "kr-retirada"} <= claves
         assert "k-vencida" not in claves
     finally:
         con.close()

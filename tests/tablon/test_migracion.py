@@ -314,3 +314,81 @@ def test_migracion_v1_descarta_claves_de_entidades_vencidas(tmp_path):
         ).fetchone()[0] == 0
     finally:
         con.close()
+
+
+def test_migracion_conserva_claves_v1_de_solicitud_retirada_hasta_caducidad(tmp_path):
+    estado = tmp_path / "estado"
+    _crear_base_v1(estado)
+    con = sqlite3.connect(str(estado / "tablon.db"))
+    try:
+        # Retirada real en v1: la solicitud, respuestas y adjuntos desaparecen
+        # pero la caché v1 (sin caducidad) sigue guardando sus claves.
+        con.execute(
+            "DELETE FROM adjuntos WHERE necesidad_id = ?",
+            ("nec_11111111111111111111111111111111",),
+        )
+        con.execute(
+            "DELETE FROM respuestas WHERE necesidad_id = ?",
+            ("nec_11111111111111111111111111111111",),
+        )
+        con.execute(
+            "DELETE FROM necesidades WHERE id = ?",
+            ("nec_11111111111111111111111111111111",),
+        )
+        con.execute(
+            """
+            INSERT INTO eventos
+                (comunidad, tipo, entidad_id, accion, version, creado)
+            VALUES ('c1', 'retirada', ?, 'retirada', 1, 1200.0)
+            """,
+            ("nec_11111111111111111111111111111111",),
+        )
+        con.execute(
+            """
+            INSERT INTO claves_reintento (perfil, operacion, clave, resultado, creado)
+            VALUES ('ana', 'retirar_necesidad', 'k-retirada', ?, 1200.0)
+            """,
+            (json.dumps({"id": "nec_11111111111111111111111111111111",
+                         "retirada": True, "reintento": False}),),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    reloj = Reloj(1000.0)
+    ana = montar(estado, "ana", "c1", reloj, comunidades={"c1": ["ana", "beto"]})
+    beto = montar(estado, "beto", "c1", reloj)
+
+    filas_claves = filas(
+        estado,
+        "SELECT clave, comunidad, caduca FROM claves_reintento ORDER BY clave",
+    )
+    assert [f["clave"] for f in filas_claves] == [
+        "k-antigua", "k-resp-antigua", "k-retirada",
+    ]
+    assert {f["comunidad"] for f in filas_claves} == {"c1"}
+    assert {f["caduca"] for f in filas_claves} == {1000.0 + 24 * 3600}
+
+    # Reintentos tras migrar: misma identidad, sin resucitar y sin duplicar.
+    pub = ana.publicar_necesidad("Otra", "Otro", clave_reintento="k-antigua")
+    assert pub["reintento"] is True and pub["id"] == "nec_11111111111111111111111111111111"
+    assert pub["vigente"] is False and pub["cuerpo"] == "Cuerpo previo"
+    resp = beto.responder_necesidad(
+        "nec_11111111111111111111111111111111", "Otra",
+        clave_reintento="k-resp-antigua",
+    )
+    assert resp["reintento"] is True and resp["id"] == "rsp_22222222222222222222222222222222"
+    assert resp["vigente"] is False
+    ret = ana.retirar_necesidad(
+        "nec_11111111111111111111111111111111", clave_reintento="k-retirada"
+    )
+    assert ret["reintento"] is True and ret["retirada"] is True
+    assert ret["vigente"] is False
+    assert contar(estado)["necesidades"] == 0
+    assert contar(estado)["respuestas"] == 0
+    assert contar(estado)["claves_reintento"] == 3
+
+    # Pasada la caducidad original (24 h desde el alta) se purgan todas.
+    reloj.poner(1000.0 + 24 * 3600)
+    ana.listar_necesidades()
+    assert contar(estado)["claves_reintento"] == 0

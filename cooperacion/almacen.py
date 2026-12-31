@@ -19,6 +19,9 @@ from .contrato import ErrorCooperacion
 
 BUSY_TIMEOUT_MS = 5000
 
+CADUCIDAD_POR_DEFECTO_S = 24 * 3600.0
+
+
 TABLA_CLAVES_REINTENTO = """
 CREATE TABLE IF NOT EXISTS claves_reintento (
     comunidad TEXT NOT NULL DEFAULT '',
@@ -230,21 +233,63 @@ class Almacen:
             time.sleep(0.05)
 
     @staticmethod
+    def _caduca_resultado(resultado: dict) -> float | None:
+        valor = resultado.get("caduca")
+        if (
+            isinstance(valor, (int, float))
+            and not isinstance(valor, bool)
+            and float(valor) > 0
+        ):
+            return float(valor)
+        return None
+
+    @staticmethod
+    def _comunidad_de_entidad(
+        con: sqlite3.Connection, entidad_id: str
+    ) -> str | None:
+        fila = con.execute(
+            """
+            SELECT comunidad FROM eventos
+            WHERE entidad_id = ? AND comunidad != ''
+            ORDER BY id DESC LIMIT 1
+            """,
+            (entidad_id,),
+        ).fetchone()
+        return str(fila["comunidad"]) if fila is not None else None
+
+    @staticmethod
+    def _caduca_de_entidad(
+        con: sqlite3.Connection, entidad_id: str
+    ) -> float | None:
+        fila = con.execute(
+            """
+            SELECT MIN(creado) AS creado FROM eventos
+            WHERE entidad_id = ? AND tipo = 'necesidad' AND accion = 'alta'
+            """,
+            (entidad_id,),
+        ).fetchone()
+        if fila is not None and fila["creado"] is not None:
+            return float(fila["creado"]) + CADUCIDAD_POR_DEFECTO_S
+        return None
+
+    @classmethod
     def _migrar_claves_reintento(
-        con: sqlite3.Connection, ahora: float
+        cls, con: sqlite3.Connection, ahora: float
     ) -> None:
-        """Pasa la caché v1 a v2 conservando solo claves de entidades vivas.
+        """Pasa la caché v1 a v2 conservando claves aún no caducadas.
 
         La fila v1 no guarda comunidad ni caducidad; se resuelven desde la
-        entidad referida por el resultado (la solicitud o, en respuestas, su
-        solicitud). Las claves de entidades retiradas, ausentes o vencidas se
-        descartan.
+        entidad referida por el resultado y, si la solicitud ya fue retirada,
+        desde el resultado cacheado (que conserva ``caduca``) o desde el evento
+        de alta (24 h). Las claves de entidades retiradas aún vigentes se
+        conservan con su comunidad; las vencidas o sin evidencia se descartan.
         """
         filas = con.execute(
             "SELECT perfil, operacion, clave, resultado, creado "
             "FROM claves_reintento"
         ).fetchall()
-        nuevas: list[tuple] = []
+        resultados: list[tuple[sqlite3.Row, dict, str, str | None]] = []
+        caducas_por_entidad: dict[str, float] = {}
         for fila in filas:
             try:
                 resultado = json.loads(fila["resultado"])
@@ -253,7 +298,11 @@ class Almacen:
             if not isinstance(resultado, dict):
                 continue
             operacion = fila["operacion"]
-            respuesta_id = resultado.get("id") if operacion == "responder_necesidad" else None
+            respuesta_id = (
+                resultado.get("id")
+                if operacion == "responder_necesidad"
+                else None
+            )
             if operacion == "responder_necesidad":
                 entidad_id = resultado.get("necesidad_id")
                 if not isinstance(entidad_id, str) and isinstance(respuesta_id, str):
@@ -267,30 +316,72 @@ class Almacen:
                 entidad_id = resultado.get("id")
             if not isinstance(entidad_id, str):
                 continue
+            caduca_resultado = cls._caduca_resultado(resultado)
+            if caduca_resultado is not None:
+                previa = caducas_por_entidad.get(entidad_id)
+                caducas_por_entidad[entidad_id] = (
+                    caduca_resultado
+                    if previa is None
+                    else max(previa, caduca_resultado)
+                )
+            resultados.append((fila, resultado, operacion, entidad_id))
+        nuevas: list[tuple] = []
+        for fila, resultado, operacion, entidad_id in resultados:
+            respuesta_id = (
+                resultado.get("id")
+                if operacion == "responder_necesidad"
+                else None
+            )
             necesidad = con.execute(
                 "SELECT comunidad, caduca FROM necesidades WHERE id = ?",
                 (entidad_id,),
             ).fetchone()
-            if necesidad is None:
-                continue
-            caduca = float(necesidad["caduca"])
+            if necesidad is not None:
+                comunidad = str(necesidad["comunidad"])
+                caduca = float(necesidad["caduca"])
+                if (
+                    operacion == "responder_necesidad"
+                    and isinstance(respuesta_id, str)
+                    and con.execute(
+                        "SELECT 1 FROM respuestas "
+                        "WHERE id = ? AND comunidad = ? AND necesidad_id = ?",
+                        (respuesta_id, comunidad, entidad_id),
+                    ).fetchone()
+                    is None
+                ):
+                    continue
+            else:
+                # Solicitud retirada (o ausente): conservar la clave de una
+                # retirada aún no caducada, con su comunidad original.
+                caduca = cls._caduca_resultado(resultado)
+                if caduca is None:
+                    caduca = caducas_por_entidad.get(entidad_id)
+                if caduca is None:
+                    caduca = cls._caduca_de_entidad(con, entidad_id)
+                comunidad_valor = cls._comunidad_de_entidad(con, entidad_id)
+                if caduca is None or comunidad_valor is None:
+                    continue
+                comunidad = comunidad_valor
+                if (
+                    operacion == "responder_necesidad"
+                    and isinstance(respuesta_id, str)
+                ):
+                    respuesta = con.execute(
+                        "SELECT comunidad, necesidad_id FROM respuestas WHERE id = ?",
+                        (respuesta_id,),
+                    ).fetchone()
+                    if respuesta is not None and (
+                        respuesta["comunidad"] != comunidad
+                        or respuesta["necesidad_id"] != entidad_id
+                    ):
+                        continue
             if caduca <= float(ahora):
                 continue
-            if (
-                operacion == "responder_necesidad"
-                and isinstance(respuesta_id, str)
-                and con.execute(
-                    "SELECT 1 FROM respuestas "
-                    "WHERE id = ? AND comunidad = ? AND necesidad_id = ?",
-                    (respuesta_id, necesidad["comunidad"], entidad_id),
-                ).fetchone()
-                is None
-            ):
-                continue
+            perfil = fila["perfil"]
             nuevas.append(
                 (
-                    necesidad["comunidad"],
-                    fila["perfil"],
+                    comunidad,
+                    perfil,
                     operacion,
                     fila["clave"],
                     entidad_id,
@@ -311,6 +402,7 @@ class Almacen:
                 """,
                 nuevas,
             )
+
 
     def inicializar(self, *, ahora: float | None = None) -> None:
         if ahora is None:
